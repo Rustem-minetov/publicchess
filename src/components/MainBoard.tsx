@@ -1,0 +1,411 @@
+"use client";
+
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Chess } from "chess.js";
+import { ChessBoard, type PremoveData } from "./ChessBoard";
+import { formatClock, oppositeColor } from "@/lib/game-logic";
+import { playSound } from "@/lib/sounds";
+import type { PieceColor, PublicGameState } from "@/lib/types";
+
+const TOKEN_KEY = "rapidchess:main_token";
+
+export function MainBoard() {
+  const [game, setGame] = useState<PublicGameState | null>(null);
+  const [premove, setPremove] = useState<PremoveData | null>(null);
+  const [clocks, setClocks] = useState({
+    white: 15 * 60 * 1000,
+    black: 15 * 60 * 1000,
+  });
+
+  const tokenRef = useRef<string | null>(null);
+  const versionRef = useRef<number | null>(null);
+  const clockSyncRef = useRef<{
+    whiteTimeMs: number;
+    blackTimeMs: number;
+    turn: PieceColor;
+    status: string;
+    movesCount: number;
+    syncedAtLocal: number;
+  } | null>(null);
+  const prevMovesCountRef = useRef<number | null>(null);
+  const prevStatusRef = useRef<string | null>(null);
+
+  const applyServerGame = useCallback((next: PublicGameState) => {
+    versionRef.current = next.version;
+    clockSyncRef.current = {
+      whiteTimeMs: next.whiteTimeMs,
+      blackTimeMs: next.blackTimeMs,
+      turn: next.turn,
+      status: next.status,
+      movesCount: next.moves.length,
+      syncedAtLocal: performance.now(),
+    };
+    setClocks({ white: next.whiteTimeMs, black: next.blackTimeMs });
+
+    const prevCount = prevMovesCountRef.current;
+    const prevStatus = prevStatusRef.current;
+
+    if (prevStatus === "waiting" && next.status === "playing") {
+      playSound("start", true);
+    } else if (
+      prevStatus === "playing" &&
+      next.status !== "playing" &&
+      next.status !== "waiting"
+    ) {
+      playSound("end", true);
+    } else if (prevCount !== null && next.moves.length > prevCount) {
+      const last = next.moves[next.moves.length - 1];
+      if (last.san.includes("#") || last.san.includes("+")) {
+        playSound("check", true);
+      } else if (last.san.startsWith("O-O")) {
+        playSound("castle", true);
+      } else if (last.captured) {
+        playSound("capture", true);
+      } else {
+        playSound("move", true);
+      }
+    }
+
+    prevMovesCountRef.current = next.moves.length;
+    prevStatusRef.current = next.status;
+    setGame(next);
+  }, []);
+
+  // Auto-seat on first visit + start live polling
+  useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const initAndPoll = async () => {
+      const storedToken = localStorage.getItem(TOKEN_KEY);
+
+      // Automatically claim one of the first 2 seats (or become spectator)
+      try {
+        const joinRes = await fetch("/api/games/main", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: storedToken || undefined }),
+          cache: "no-store",
+        });
+        const joinData = await joinRes.json();
+        if (!active) return;
+
+        if (joinData.token) {
+          localStorage.setItem(TOKEN_KEY, joinData.token);
+          tokenRef.current = joinData.token;
+        } else {
+          tokenRef.current = null;
+        }
+
+        if (joinData.game) {
+          applyServerGame(joinData.game as PublicGameState);
+        }
+      } catch {
+        // Retry in poll loop
+      }
+
+      const poll = async () => {
+        if (!active) return;
+        try {
+          const params = new URLSearchParams();
+          if (tokenRef.current) params.set("token", tokenRef.current);
+          if (versionRef.current !== null) {
+            params.set("sinceVersion", String(versionRef.current));
+          }
+
+          const res = await fetch(`/api/games/main?${params.toString()}`, {
+            cache: "no-store",
+          });
+          if (!active) return;
+          if (res.ok) {
+            const data = await res.json();
+            if (data.game) {
+              applyServerGame(data.game as PublicGameState);
+            }
+          }
+        } catch {
+          // Ignore transient network errors
+        }
+
+        if (!active) return;
+        timer = setTimeout(poll, 700);
+      };
+
+      timer = setTimeout(poll, 700);
+    };
+
+    initAndPoll();
+
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [applyServerGame]);
+
+  // Smooth local clock ticker
+  useEffect(() => {
+    const interval = setInterval(() => {
+      const sync = clockSyncRef.current;
+      if (!sync) return;
+      if (sync.status !== "playing" || sync.movesCount === 0) {
+        setClocks({ white: sync.whiteTimeMs, black: sync.blackTimeMs });
+        return;
+      }
+      const elapsed = Math.max(0, performance.now() - sync.syncedAtLocal);
+      if (sync.turn === "w") {
+        setClocks({
+          white: Math.max(0, sync.whiteTimeMs - elapsed),
+          black: sync.blackTimeMs,
+        });
+      } else {
+        setClocks({
+          white: sync.whiteTimeMs,
+          black: Math.max(0, sync.blackTimeMs - elapsed),
+        });
+      }
+    }, 100);
+
+    return () => clearInterval(interval);
+  }, []);
+
+  const handleMove = useCallback(
+    async (from: string, to: string, promotion?: "q" | "r" | "b" | "n") => {
+      if (!game || !tokenRef.current) return;
+      setPremove(null);
+
+      const prevGame = game;
+      try {
+        const chess = new Chess(game.fen);
+        const moved = chess.move({ from, to, promotion: promotion || "q" });
+        if (moved) {
+          setGame({
+            ...game,
+            fen: chess.fen(),
+            turn: chess.turn(),
+            lastMove: { from: moved.from, to: moved.to },
+          });
+        }
+      } catch {
+        // Server validates
+      }
+
+      try {
+        const res = await fetch("/api/games/main/move", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            token: tokenRef.current,
+            from,
+            to,
+            promotion,
+          }),
+        });
+        const data = await res.json();
+        if (data.game) {
+          applyServerGame(data.game as PublicGameState);
+        } else if (!res.ok) {
+          setGame(prevGame);
+        }
+      } catch {
+        setGame(prevGame);
+      }
+    },
+    [game, applyServerGame]
+  );
+
+  // Auto-execute queued premove when turn flips to us
+  useEffect(() => {
+    if (!game || !premove || !tokenRef.current) return;
+    const playerColor: PieceColor | null =
+      game.you === "w" || game.you === "b" ? game.you : null;
+
+    if (game.status !== "playing" || !playerColor) {
+      setPremove(null);
+      return;
+    }
+
+    if (game.turn !== playerColor) return;
+
+    const pending = premove;
+    setPremove(null);
+
+    try {
+      const chess = new Chess(game.fen);
+      const valid = chess.move({
+        from: pending.from,
+        to: pending.to,
+        promotion: pending.promotion || "q",
+      });
+      if (valid) {
+        handleMove(pending.from, pending.to, pending.promotion || "q");
+      }
+    } catch {
+      // Cancelled if illegal
+    }
+  }, [game, premove, handleMove]);
+
+  const handleReset = async () => {
+    if (!tokenRef.current) return;
+    try {
+      const res = await fetch("/api/games/main/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: tokenRef.current, action: "reset" }),
+      });
+      const data = await res.json();
+      if (data.game) {
+        setPremove(null);
+        applyServerGame(data.game as PublicGameState);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const playerColor: PieceColor | null =
+    game?.you === "w" || game?.you === "b" ? game.you : null;
+  const orientation: PieceColor = playerColor === "b" ? "b" : "w";
+  const topColor = oppositeColor(orientation);
+  const bottomColor = orientation;
+
+  const isGameOver =
+    game !== null && game.status !== "waiting" && game.status !== "playing";
+  const isMyTurn =
+    game !== null &&
+    game.status === "playing" &&
+    playerColor !== null &&
+    game.turn === playerColor;
+
+  const renderClockRow = (side: PieceColor, isBottom: boolean) => {
+    const ms = side === "w" ? clocks.white : clocks.black;
+    const isActive =
+      game?.status === "playing" &&
+      game.turn === side &&
+      game.moves.length > 0;
+    const isLow = ms < 60000 && game?.status === "playing";
+
+    const roleLabel =
+      isBottom && playerColor
+        ? playerColor === "w"
+          ? "белые"
+          : "чёрные"
+        : isBottom && game?.you === "spectator"
+          ? "наблюдатель"
+          : !isBottom && game?.status === "waiting"
+            ? "ожидание"
+            : "";
+
+    return (
+      <div className="w-full max-w-[min(90vw,74vh,640px)] flex items-center justify-between py-2.5 px-0.5">
+        <span className="text-xs tracking-wide text-zinc-500 flex items-center gap-2">
+          {roleLabel && (
+            <span className="inline-flex items-center gap-1.5">
+              {isBottom && playerColor && (
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    playerColor === "w"
+                      ? "bg-[#ECEAE4]"
+                      : "bg-zinc-600 border border-zinc-400"
+                  }`}
+                />
+              )}
+              {roleLabel}
+            </span>
+          )}
+          {isBottom && premove && (
+            <button
+              type="button"
+              onClick={() => setPremove(null)}
+              className="text-[#D9827A] hover:text-zinc-200 transition-colors cursor-pointer"
+            >
+              {premove.from}→{premove.to} ×
+            </button>
+          )}
+        </span>
+
+        <div
+          className={`font-mono text-sm sm:text-[15px] font-medium tabular-nums px-2.5 py-1 rounded-[5px] min-w-[72px] text-center border transition-colors ${
+            isLow && isActive
+              ? "bg-[#C44D45] border-[#C44D45] text-white"
+              : isActive
+                ? "bg-[#ECEAE4] border-[#ECEAE4] text-[#111110]"
+                : "bg-transparent border-white/10 text-zinc-500"
+          }`}
+        >
+          {formatClock(ms)}
+        </div>
+      </div>
+    );
+  };
+
+  const getGameOverLabel = () => {
+    if (!game) return "";
+    switch (game.status) {
+      case "checkmate":
+        return `Мат — ${game.winner === "w" ? "белые" : "чёрные"} победили`;
+      case "timeout":
+        return `Время вышло — ${game.winner === "w" ? "белые" : "чёрные"} победили`;
+      case "resigned":
+        return `${game.winner === "w" ? "Белые" : "Чёрные"} победили`;
+      case "stalemate":
+        return "Пат";
+      case "draw":
+        return "Ничья";
+      default:
+        return "";
+    }
+  };
+
+  return (
+    <main className="min-h-screen w-full bg-[#111110] flex flex-col items-center justify-center p-3 sm:p-6 overflow-hidden">
+      <div className="w-full max-w-[min(90vw,74vh,640px)] mb-3 flex items-center justify-between px-0.5">
+        <h1 className="text-[13px] font-medium tracking-[0.04em] text-zinc-400 lowercase select-none">
+          public chess
+        </h1>
+        <span className="text-[11px] font-mono text-zinc-600 select-none">
+          15+0
+        </span>
+      </div>
+
+      {renderClockRow(topColor, false)}
+
+      <div className="relative w-full max-w-[min(90vw,74vh,640px)]">
+        <ChessBoard
+          fen={
+            game?.fen ??
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+          }
+          orientation={orientation}
+          playerColor={playerColor}
+          interactive={isMyTurn}
+          canPremove={game?.status === "playing" && playerColor !== null}
+          premove={premove}
+          onPremove={setPremove}
+          lastMove={game?.lastMove ?? null}
+          onMove={handleMove}
+        />
+
+        {isGameOver && (
+          <div className="absolute inset-0 z-40 bg-black/55 backdrop-blur-[2px] rounded-[6px] flex items-center justify-center p-4">
+            <div className="bg-[#181817] border border-white/10 rounded-xl px-6 py-5 text-center shadow-2xl space-y-3.5">
+              <p className="text-sm font-medium tracking-wide text-[#ECEAE4]">
+                {getGameOverLabel()}
+              </p>
+              {playerColor && tokenRef.current && (
+                <button
+                  type="button"
+                  onClick={handleReset}
+                  className="px-4 py-2 rounded-md bg-[#ECEAE4] hover:bg-white text-[#111110] font-medium text-xs tracking-wide transition cursor-pointer"
+                >
+                  новая партия
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {renderClockRow(bottomColor, true)}
+    </main>
+  );
+}
