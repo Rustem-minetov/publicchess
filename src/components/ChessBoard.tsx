@@ -335,11 +335,12 @@ export function ChessBoard({
     return () => window.removeEventListener("mouseup", onWindowMouseUp);
   }, []);
 
-  // Reset selection when turn flips
+  // Reset selection and promotion picker when position changes
   useEffect(() => {
     setSelected(null);
     setDraggingFrom(null);
     setDragOver(null);
+    setPromotion(null);
   }, [fen]);
 
   const checkedKingSquare = useMemo(() => {
