@@ -10,11 +10,11 @@ export const STARTING_FEN = new Chess().fen();
  */
 export function replayMoves(
   moves: Pick<MoveRecord, "san">[],
-  fallbackFen = STARTING_FEN
+  fallbackFen?: string
 ): Chess {
   const chess = new Chess();
   if (!Array.isArray(moves) || moves.length === 0) {
-    return fallbackFen === STARTING_FEN ? chess : new Chess(fallbackFen);
+    return fallbackFen ? new Chess(fallbackFen) : chess;
   }
   try {
     for (const record of moves) {
@@ -25,7 +25,7 @@ export function replayMoves(
     }
     return chess;
   } catch {
-    return new Chess(fallbackFen);
+    return fallbackFen ? new Chess(fallbackFen) : new Chess();
   }
 }
 export const NEXT_MATCH_DELAY_MS = 5 * 1000;
