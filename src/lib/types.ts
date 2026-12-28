@@ -31,6 +31,7 @@ export type GameEndReason = "left" | "disconnect" | "resigned";
 export interface GameState {
   id: string;
   version: number;
+  rev?: number;
   createdAt: number;
   baseTimeMs: number;
   incrementMs: number;

@@ -70,23 +70,39 @@ async function redisCommand<T = unknown>(
   return data.result ?? null;
 }
 
-const CAS_LUA = `
+export const CAS_LUA = `
 local current = redis.call("GET", KEYS[1])
 local expected = tonumber(ARGV[1])
 if not current then
-  if expected == 0 then
+  if expected == -1 then
     redis.call("SET", KEYS[1], ARGV[2], "EX", tonumber(ARGV[3]))
     return 1
   end
   return 0
 end
+if expected == -1 then
+  return 0
+end
 local ok, decoded = pcall(cjson.decode, current)
-if not ok or not decoded or tonumber(decoded.version) ~= expected then
+if not ok or not decoded then
+  return 0
+end
+local currentRev = tonumber(decoded.rev)
+if currentRev == nil then
+  currentRev = 0
+end
+if currentRev ~= expected then
   return 0
 end
 redis.call("SET", KEYS[1], ARGV[2], "EX", tonumber(ARGV[3]))
 return 1
 `;
+
+export function getRev(game: GameState): number {
+  return typeof game.rev === "number" && Number.isFinite(game.rev)
+    ? game.rev
+    : 0;
+}
 
 export function generatePlayerToken(): string {
   return crypto.randomBytes(24).toString("base64url");
@@ -120,12 +136,13 @@ export async function getGame(id: string): Promise<GameState | null> {
 }
 
 /**
- * Atomically writes `nextGame` only if the stored version matches `expectedVersion`.
- * Pass `expectedVersion = 0` to create a new record only if it does not exist.
+ * Atomically writes `nextGame` only if the stored `rev` matches `expectedRev`.
+ * Pass `expectedRev = -1` to create a new record only if the key does not exist.
+ * Existing records without `rev` are treated as `rev = 0`.
  */
 export async function compareAndSwapGame(
   id: string,
-  expectedVersion: number,
+  expectedRev: number,
   nextGame: GameState
 ): Promise<boolean> {
   const normalizedId = id.trim().toLowerCase();
@@ -137,7 +154,7 @@ export async function compareAndSwapGame(
       CAS_LUA,
       1,
       gameKey(normalizedId),
-      expectedVersion,
+      expectedRev,
       JSON.stringify(nextGame),
       GAME_TTL_SECONDS,
     ]);
@@ -147,12 +164,13 @@ export async function compareAndSwapGame(
   const map = getMemoryMap();
   const current = map.get(normalizedId);
   if (!current) {
-    if (expectedVersion !== 0) return false;
+    if (expectedRev !== -1) return false;
     map.set(normalizedId, cloneGame(nextGame));
     return true;
   }
 
-  if (current.version !== expectedVersion) return false;
+  if (expectedRev === -1) return false;
+  if (getRev(current) !== expectedRev) return false;
   map.set(normalizedId, cloneGame(nextGame));
   return true;
 }
@@ -187,13 +205,15 @@ export async function mutateGame<T>(
       if (outcome.changed && outcome.bumpVersion !== false) {
         initial.version += 1;
       }
-      const saved = await compareAndSwapGame(id, 0, initial);
+      initial.rev = 1;
+      const saved = await compareAndSwapGame(id, -1, initial);
       if (saved) {
         return { game: initial, result: outcome.result, now };
       }
       continue;
     }
 
+    const expectedRev = getRev(existing);
     const expectedVersion = existing.version;
     const outcome = mutator(existing, now);
 
@@ -204,12 +224,11 @@ export async function mutateGame<T>(
     if (outcome.bumpVersion !== false) {
       existing.version += 1;
     } else {
-      // Heartbeat-only writes still advance version? No, keep version unchanged
-      // by swapping directly only when expectedVersion matches.
       existing.version = expectedVersion;
     }
+    existing.rev = expectedRev + 1;
 
-    const saved = await compareAndSwapGame(id, expectedVersion, existing);
+    const saved = await compareAndSwapGame(id, expectedRev, existing);
     if (saved) {
       return { game: existing, result: outcome.result, now };
     }
