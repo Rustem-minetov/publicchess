@@ -63,6 +63,11 @@ function getSlotLastSeen(slot: PlayerSlot | null): number {
   return slot.lastSeenAt || slot.joinedAt || 0;
 }
 
+export function isSlotActive(slot: PlayerSlot | null, now: number): boolean {
+  if (!slot) return false;
+  return now - getSlotLastSeen(slot) <= SPECTATOR_TTL_MS;
+}
+
 export function ensureQueue(game: GameState): PlayerSlot[] {
   if (!Array.isArray(game.queue)) {
     game.queue = [];
@@ -70,7 +75,19 @@ export function ensureQueue(game: GameState): PlayerSlot[] {
   return game.queue;
 }
 
-export function resetBoardState(game: GameState, swapColors: boolean) {
+export function resetBoardState(
+  game: GameState,
+  swapColors: boolean,
+  now?: number
+) {
+  if (typeof now === "number") {
+    if (game.white && !isSlotActive(game.white, now)) {
+      game.white = null;
+    }
+    if (game.black && !isSlotActive(game.black, now)) {
+      game.black = null;
+    }
+  }
   if (swapColors) {
     const oldWhite = game.white;
     game.white = game.black;
@@ -119,7 +136,8 @@ function pruneStaleQueue(game: GameState, now: number): boolean {
  * cooldown expires. The pair that just finished moves to the back of the queue.
  */
 function advanceToNextMatch(game: GameState, now: number): boolean {
-  const queue = ensureQueue(game);
+  const queue = ensureQueue(game).filter((slot) => isSlotActive(slot, now));
+  game.queue = queue;
   if (!isFinishedStatus(game.status)) return false;
   if (typeof game.finishedAt !== "number") return false;
   if (queue.length === 0) return false;
@@ -129,17 +147,21 @@ function advanceToNextMatch(game: GameState, now: number): boolean {
   const oldBlack = game.black;
   const nextQueue = [...queue];
 
-  // Don't re-queue a player who just forfeited due to disconnect
+  // Don't re-queue a player who just forfeited due to disconnect or stopped responding
   const whiteDisconnectedOut =
     game.endReason === "disconnect" && game.winner === "b";
   const blackDisconnectedOut =
     game.endReason === "disconnect" && game.winner === "w";
 
-  const keepWhite = Boolean(oldWhite && !whiteDisconnectedOut);
-  const keepBlack = Boolean(oldBlack && !blackDisconnectedOut);
+  const keepWhite = Boolean(
+    oldWhite && !whiteDisconnectedOut && isSlotActive(oldWhite, now)
+  );
+  const keepBlack = Boolean(
+    oldBlack && !blackDisconnectedOut && isSlotActive(oldBlack, now)
+  );
 
-  // If only one player remained (e.g. opponent left) and 1 player is waiting,
-  // keep the remaining player's color instead of swapping them unexpectedly.
+  // If only one active player remained (e.g. opponent left or closed tab) and
+  // 1 player is waiting, keep the remaining player's color instead of swapping them.
   if (queue.length === 1 && keepWhite !== keepBlack) {
     const challenger = queue.shift()!;
     challenger.lastSeenAt = now;

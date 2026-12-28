@@ -89,7 +89,7 @@ export async function POST(req: Request) {
         };
       }
 
-      resetBoardState(g, true);
+      resetBoardState(g, true, ts);
       return {
         changed: true,
         bumpVersion: true,
