@@ -1,8 +1,33 @@
 import { Chess } from "chess.js";
-import type { GameState, GameStatus, PieceColor, PublicGameState } from "./types";
+import type { GameState, GameStatus, MoveRecord, PieceColor, PublicGameState } from "./types";
 import { getStorageMode } from "./store";
 
 export const STARTING_FEN = new Chess().fen();
+
+/**
+ * Reconstructs a Chess instance with full move history so repetition draws
+ * (threefold repetition) and full PGN generation work accurately.
+ */
+export function replayMoves(
+  moves: Pick<MoveRecord, "san">[],
+  fallbackFen = STARTING_FEN
+): Chess {
+  const chess = new Chess();
+  if (!Array.isArray(moves) || moves.length === 0) {
+    return fallbackFen === STARTING_FEN ? chess : new Chess(fallbackFen);
+  }
+  try {
+    for (const record of moves) {
+      chess.move(record.san);
+    }
+    if (fallbackFen && chess.fen() !== fallbackFen) {
+      return new Chess(fallbackFen);
+    }
+    return chess;
+  } catch {
+    return new Chess(fallbackFen);
+  }
+}
 export const NEXT_MATCH_DELAY_MS = 5 * 1000;
 /** Show connection warning after 15s without a heartbeat during an active game. */
 export const DISCONNECT_DETECT_MS = 15 * 1000;

@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { Chess } from "chess.js";
-import { toPublicGame } from "@/lib/game-logic";
+import { replayMoves, toPublicGame } from "@/lib/game-logic";
 import {
   NO_STORE_HEADERS,
   extractTokenFromRequest,
@@ -95,7 +94,7 @@ export async function POST(req: Request) {
         };
       }
 
-      const chess = new Chess(g.fen);
+      const chess = replayMoves(g.moves, g.fen);
       let move;
       try {
         move = chess.move({ from, to, promotion });
