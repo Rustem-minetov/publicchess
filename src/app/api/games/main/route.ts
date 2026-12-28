@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { generatePlayerToken } from "@/lib/store";
 import { toPublicGame } from "@/lib/game-logic";
 import {
+  PLAYER_COOKIE_NAME,
+  extractTokenFromRequest,
   maintainMainGame,
   mutateMainGame,
   touchPlayerHeartbeat,
@@ -12,7 +14,7 @@ export const dynamic = "force-dynamic";
 export async function GET(req: Request) {
   try {
     const url = new URL(req.url);
-    const token = req.headers.get("x-player-token");
+    const token = extractTokenFromRequest(req);
     const sinceVersionRaw = url.searchParams.get("sinceVersion");
     const sinceVersion =
       sinceVersionRaw !== null ? Number(sinceVersionRaw) : null;
@@ -56,10 +58,7 @@ export async function POST(req: Request) {
     const body = (await req.json().catch(() => ({}))) as {
       token?: string;
     };
-    const incomingToken =
-      typeof body.token === "string" && body.token.length <= 128
-        ? body.token
-        : req.headers.get("x-player-token");
+    const incomingToken = extractTokenFromRequest(req, body.token);
 
     const { game, result, now } = await mutateMainGame<{
       role: "w" | "b" | "spectator";
@@ -67,13 +66,13 @@ export async function POST(req: Request) {
     }>((g, ts) => {
       const stateChanged = maintainMainGame(g, ts);
 
-      // Existing player keeps their seat
+      // Existing player always keeps their seat on refresh
       if (incomingToken && g.white?.token === incomingToken) {
         g.white.lastSeenAt = ts;
         return {
           changed: true,
           bumpVersion: stateChanged,
-          result: { role: "w" as const, token: incomingToken },
+          result: { role: "w", token: incomingToken },
         };
       }
       if (incomingToken && g.black?.token === incomingToken) {
@@ -81,11 +80,11 @@ export async function POST(req: Request) {
         return {
           changed: true,
           bumpVersion: stateChanged,
-          result: { role: "b" as const, token: incomingToken },
+          result: { role: "b", token: incomingToken },
         };
       }
 
-      // First two active visitors automatically take White and Black
+      // First two players take White and Black; never replace an occupied seat
       if (!g.white) {
         const newToken = generatePlayerToken();
         g.white = {
@@ -100,7 +99,7 @@ export async function POST(req: Request) {
         return {
           changed: true,
           bumpVersion: true,
-          result: { role: "w" as const, token: newToken },
+          result: { role: "w", token: newToken },
         };
       }
 
@@ -118,7 +117,7 @@ export async function POST(req: Request) {
         return {
           changed: true,
           bumpVersion: true,
-          result: { role: "b" as const, token: newToken },
+          result: { role: "b", token: newToken },
         };
       }
 
@@ -126,11 +125,11 @@ export async function POST(req: Request) {
       return {
         changed: stateChanged,
         bumpVersion: stateChanged,
-        result: { role: "spectator" as const, token: null as string | null },
+        result: { role: "spectator", token: null },
       };
     });
 
-    return NextResponse.json(
+    const response = NextResponse.json(
       {
         game: toPublicGame(game, result.token, now),
         token: result.token,
@@ -138,6 +137,17 @@ export async function POST(req: Request) {
       },
       { headers: { "Cache-Control": "no-store" } }
     );
+
+    if (result.token) {
+      response.cookies.set(PLAYER_COOKIE_NAME, result.token, {
+        httpOnly: false,
+        sameSite: "lax",
+        path: "/",
+        maxAge: 60 * 60 * 24 * 7,
+      });
+    }
+
+    return response;
   } catch (err) {
     console.error("Failed to seat player:", err);
     return NextResponse.json({ error: "Ошибка подключения" }, { status: 500 });

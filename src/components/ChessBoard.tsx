@@ -688,7 +688,7 @@ export function ChessBoard({
 
                 {/* Legal move indicator */}
                 {isLegalTarget && !isCaptureTarget && (
-                  <div className="w-[30%] h-[30%] rounded-full bg-black/20 pointer-events-none z-10" />
+                  <div className="absolute w-[28%] h-[28%] rounded-full bg-black/20 pointer-events-none z-10" />
                 )}
 
                 {isLegalTarget && isCaptureTarget && (
@@ -696,8 +696,12 @@ export function ChessBoard({
                 )}
 
                 {/* Premove target indicator */}
-                {isPremoveTarget && (
-                  <div className="w-[24%] h-[24%] rounded-full bg-[#BF6B64]/50 pointer-events-none z-10" />
+                {isPremoveTarget && !cell && (
+                  <div className="absolute w-[24%] h-[24%] rounded-full bg-[#BF6B64]/55 pointer-events-none z-10" />
+                )}
+
+                {isPremoveTarget && cell && (
+                  <div className="absolute inset-[6%] rounded-full border-[5px] border-[#BF6B64]/60 pointer-events-none z-10" />
                 )}
 
                 {/* Piece */}
@@ -719,7 +723,7 @@ export function ChessBoard({
                       setDraggingFrom(null);
                       setDragOver(null);
                     }}
-                    className={`w-[88%] h-[88%] z-20 transition-transform duration-100 ${
+                    className={`relative w-[88%] h-[88%] z-20 transition-transform duration-100 ${
                       draggingFrom === square ? "opacity-50 scale-95" : ""
                     }`}
                   >

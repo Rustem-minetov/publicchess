@@ -8,11 +8,48 @@ import { playSound } from "@/lib/sounds";
 import type { PieceColor, PublicGameState } from "@/lib/types";
 
 const TOKEN_KEY = "publicchess:main_token";
+const COOKIE_NAME = "publicchess_token";
 
 interface JoinResponse {
   game?: PublicGameState;
   token?: string | null;
   role?: PieceColor | "spectator";
+}
+
+function readStoredToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const ls = localStorage.getItem(TOKEN_KEY);
+    if (ls) return ls;
+  } catch {
+    // ignore
+  }
+  const match = document.cookie.match(
+    new RegExp(`(?:^|;\\s*)${COOKIE_NAME}=([^;]+)`)
+  );
+  if (match && match[1]) {
+    try {
+      return decodeURIComponent(match[1]);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function persistToken(token: string | null) {
+  if (typeof window === "undefined") return;
+  try {
+    if (token) {
+      localStorage.setItem(TOKEN_KEY, token);
+      document.cookie = `${COOKIE_NAME}=${encodeURIComponent(token)}; path=/; max-age=${60 * 60 * 24 * 7}; SameSite=Lax`;
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+      document.cookie = `${COOKIE_NAME}=; path=/; max-age=0; SameSite=Lax`;
+    }
+  } catch {
+    // ignore
+  }
 }
 
 // Single-flight guard so React Strict Mode double-mount in dev
@@ -22,9 +59,16 @@ let inFlightJoin: Promise<JoinResponse> | null = null;
 function joinMainRoom(existingToken: string | null): Promise<JoinResponse> {
   if (inFlightJoin) return inFlightJoin;
 
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (existingToken) {
+    headers["x-player-token"] = existingToken;
+  }
+
   inFlightJoin = fetch("/api/games/main", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({ token: existingToken || undefined }),
     cache: "no-store",
   })
@@ -44,6 +88,7 @@ function joinMainRoom(existingToken: string | null): Promise<JoinResponse> {
 export function MainBoard() {
   const [game, setGame] = useState<PublicGameState | null>(null);
   const [premove, setPremove] = useState<PremoveData | null>(null);
+  const [confirmLeave, setConfirmLeave] = useState(false);
   const [clocks, setClocks] = useState({
     white: 15 * 60 * 1000,
     black: 15 * 60 * 1000,
@@ -80,16 +125,6 @@ export function MainBoard() {
       versionRef.current = next.version;
       roleRef.current = next.you;
       statusRef.current = next.status;
-
-      // If our stored token was released (e.g. idle timeout), drop it cleanly
-      if (next.you === "spectator" && tokenRef.current) {
-        tokenRef.current = null;
-        try {
-          localStorage.removeItem(TOKEN_KEY);
-        } catch {
-          // ignore storage errors
-        }
-      }
 
       clockSyncRef.current = {
         whiteTimeMs: next.whiteTimeMs,
@@ -132,7 +167,7 @@ export function MainBoard() {
     []
   );
 
-  // Auto-seat on visit + smart visibility-aware polling
+  // Auto-seat on visit (and keep seat across refreshes) + smart visibility-aware polling
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -157,7 +192,6 @@ export function MainBoard() {
       if (!active) return;
       if (document.visibilityState === "hidden") return;
 
-      // Skip poll while a move request is in flight so optimistic UI doesn't flicker
       if (movingRef.current) {
         scheduleNext();
         return;
@@ -210,11 +244,9 @@ export function MainBoard() {
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     const init = async () => {
-      let storedToken: string | null = null;
-      try {
-        storedToken = localStorage.getItem(TOKEN_KEY);
-      } catch {
-        storedToken = null;
+      const storedToken = readStoredToken();
+      if (storedToken) {
+        tokenRef.current = storedToken;
       }
 
       try {
@@ -222,19 +254,11 @@ export function MainBoard() {
         if (!active) return;
 
         if (joinData.token) {
-          try {
-            localStorage.setItem(TOKEN_KEY, joinData.token);
-          } catch {
-            // ignore
-          }
+          persistToken(joinData.token);
           tokenRef.current = joinData.token;
-        } else {
-          try {
-            localStorage.removeItem(TOKEN_KEY);
-          } catch {
-            // ignore
-          }
+        } else if (joinData.role === "spectator") {
           tokenRef.current = null;
+          persistToken(null);
         }
 
         if (joinData.game) {
@@ -378,6 +402,31 @@ export function MainBoard() {
       const data = await res.json();
       if (data.game) {
         setPremove(null);
+        setConfirmLeave(false);
+        applyServerGame(data.game as PublicGameState, true);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleLeave = async () => {
+    if (!tokenRef.current) return;
+    setConfirmLeave(false);
+    try {
+      const res = await fetch("/api/games/main/action", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-player-token": tokenRef.current,
+        },
+        body: JSON.stringify({ action: "leave" }),
+      });
+      const data = await res.json();
+      tokenRef.current = null;
+      persistToken(null);
+      setPremove(null);
+      if (data.game) {
         applyServerGame(data.game as PublicGameState, true);
       }
     } catch {
@@ -406,6 +455,7 @@ export function MainBoard() {
       game.turn === side &&
       game.moves.length > 0;
     const isLow = ms < 60000 && game?.status === "playing";
+    const isWhiteSide = side === "w";
 
     const roleLabel =
       isBottom && playerColor
@@ -416,25 +466,38 @@ export function MainBoard() {
           ? "наблюдатель"
           : !isBottom && game?.status === "waiting"
             ? "ожидание"
-            : "";
+            : isWhiteSide
+              ? "белые"
+              : "чёрные";
+
+    // Distinct styling so White's clock and Black's clock are never confused
+    const clockStyle =
+      isLow && isActive
+        ? "bg-[#C44D45] border-[#C44D45] text-white"
+        : isActive
+          ? isWhiteSide
+            ? "bg-[#ECEAE4] border-[#ECEAE4] text-[#111110]"
+            : "bg-[#242422] border-[#ECEAE4]/70 text-[#ECEAE4]"
+          : isWhiteSide
+            ? "bg-[#ECEAE4]/10 border-white/15 text-zinc-400"
+            : "bg-transparent border-white/10 text-zinc-500";
 
     return (
       <div className="w-full max-w-[min(90vw,74vh,640px)] flex items-center justify-between py-2.5 px-0.5">
-        <span className="text-xs tracking-wide text-zinc-500 flex items-center gap-2">
-          {roleLabel && (
-            <span className="inline-flex items-center gap-1.5">
-              {isBottom && playerColor && (
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    playerColor === "w"
-                      ? "bg-[#ECEAE4]"
-                      : "bg-zinc-600 border border-zinc-400"
-                  }`}
-                />
-              )}
+        <span className="text-xs tracking-wide text-zinc-500 flex items-center gap-2.5">
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className={`w-2 h-2 rounded-full ${
+                isWhiteSide
+                  ? "bg-[#ECEAE4]"
+                  : "bg-[#262624] border border-zinc-400"
+              }`}
+            />
+            <span className={isActive ? "text-zinc-200" : "text-zinc-500"}>
               {roleLabel}
             </span>
-          )}
+          </span>
+
           {isBottom && premove && (
             <button
               type="button"
@@ -444,16 +507,39 @@ export function MainBoard() {
               {premove.from}→{premove.to} ×
             </button>
           )}
+
+          {isBottom && playerColor && !isGameOver && (
+            confirmLeave ? (
+              <span className="inline-flex items-center gap-1.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={handleLeave}
+                  className="text-[#E07A72] hover:text-red-300 cursor-pointer"
+                >
+                  выйти?
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmLeave(false)}
+                  className="text-zinc-500 hover:text-zinc-300 cursor-pointer"
+                >
+                  нет
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmLeave(true)}
+                className="text-[11px] text-zinc-600 hover:text-zinc-300 transition-colors cursor-pointer"
+              >
+                выйти
+              </button>
+            )
+          )}
         </span>
 
         <div
-          className={`font-mono text-sm sm:text-[15px] font-medium tabular-nums px-2.5 py-1 rounded-[5px] min-w-[72px] text-center border transition-colors ${
-            isLow && isActive
-              ? "bg-[#C44D45] border-[#C44D45] text-white"
-              : isActive
-                ? "bg-[#ECEAE4] border-[#ECEAE4] text-[#111110]"
-                : "bg-transparent border-white/10 text-zinc-500"
-          }`}
+          className={`font-mono text-sm sm:text-[15px] font-medium tabular-nums px-2.5 py-1 rounded-[5px] min-w-[72px] text-center border transition-colors ${clockStyle}`}
         >
           {formatClock(ms)}
         </div>
@@ -515,13 +601,22 @@ export function MainBoard() {
                 {getGameOverLabel()}
               </p>
               {playerColor && tokenRef.current && (
-                <button
-                  type="button"
-                  onClick={handleReset}
-                  className="px-4 py-2 rounded-md bg-[#ECEAE4] hover:bg-white text-[#111110] font-medium text-xs tracking-wide transition cursor-pointer"
-                >
-                  новая партия
-                </button>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleReset}
+                    className="px-4 py-2 rounded-md bg-[#ECEAE4] hover:bg-white text-[#111110] font-medium text-xs tracking-wide transition cursor-pointer"
+                  >
+                    новая партия
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLeave}
+                    className="px-3.5 py-2 rounded-md bg-transparent border border-white/15 hover:border-white/30 text-zinc-300 font-medium text-xs tracking-wide transition cursor-pointer"
+                  >
+                    выйти
+                  </button>
+                </div>
               )}
             </div>
           </div>

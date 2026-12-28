@@ -1,18 +1,13 @@
 import { STARTING_FEN, applyClockTick } from "./game-logic";
 import { mutateGame, type MutateResult } from "./store";
-import type { GameState, PlayerSlot } from "./types";
+import type { GameState, PieceColor, PlayerSlot } from "./types";
 
 export const MAIN_GAME_ID = "main";
 export const MAIN_BASE_TIME_MS = 15 * 60 * 1000;
+export const PLAYER_COOKIE_NAME = "publicchess_token";
 
-/** Throttle Redis heartbeat writes to at most once every 25s per player. */
-export const HEARTBEAT_WRITE_INTERVAL_MS = 25 * 1000;
-
-/** Free an idle seat if no player has started or if game ended. */
-export const IDLE_SEAT_TIMEOUT_MS = 2 * 60 * 1000;
-
-/** If a player vanishes completely mid-game (after moves started), forfeit them after 3 min. */
-export const MIDGAME_ABANDON_TIMEOUT_MS = 3 * 60 * 1000;
+/** Throttle Redis heartbeat writes to at most once every 30s per player. */
+export const HEARTBEAT_WRITE_INTERVAL_MS = 30 * 1000;
 
 export function createMainGame(now = Date.now()): GameState {
   return {
@@ -65,105 +60,79 @@ export function resetBoardState(game: GameState, swapColors: boolean) {
 }
 
 /**
- * Releases stale/abandoned seats and updates timeout state in place.
- * Returns whether game state changed meaningfully (requiring a version bump).
+ * Only checks clock timeouts. Seated players stay in the match across refreshes
+ * and temporary disconnects until they explicitly leave or the game ends.
  */
 export function maintainMainGame(game: GameState, now: number): boolean {
-  let changed = false;
+  return applyClockTick(game, now);
+}
 
-  // First check clock timeout
-  if (applyClockTick(game, now)) {
-    changed = true;
+/**
+ * Removes a player who explicitly chose to leave.
+ * - If a game is in progress (moves made), they forfeit so the opponent wins.
+ * - Otherwise their seat is simply freed for the next visitor.
+ */
+export function leavePlayerSeat(game: GameState, color: PieceColor, now: number) {
+  const isPlayingWithMoves = game.status === "playing" && game.moves.length > 0;
+
+  if (isPlayingWithMoves) {
+    game.status = "resigned";
+    game.winner = color === "w" ? "b" : "w";
+    game.lastClockUpdateAt = now;
   }
 
-  const whiteIdle = game.white
-    ? now - getSlotLastSeen(game.white) >= IDLE_SEAT_TIMEOUT_MS
-    : false;
-  const blackIdle = game.black
-    ? now - getSlotLastSeen(game.black) >= IDLE_SEAT_TIMEOUT_MS
-    : false;
-
-  const isOver = game.status !== "waiting" && game.status !== "playing";
-
-  // Both players disappeared -> clean board for next pair of visitors
-  if ((game.white || game.black) && (!game.white || whiteIdle) && (!game.black || blackIdle)) {
-    const anyHadSeat = Boolean(game.white || game.black);
-    if (anyHadSeat && (game.moves.length === 0 || isOver || (whiteIdle && blackIdle))) {
-      game.white = null;
-      game.black = null;
-      resetBoardState(game, false);
-      return true;
-    }
+  if (color === "w") {
+    game.white = null;
+  } else {
+    game.black = null;
   }
 
-  // In waiting state or before move 1: release whichever single seat is AFK
-  if (game.status === "waiting" || (game.status === "playing" && game.moves.length === 0)) {
-    if (whiteIdle) {
-      game.white = null;
-      changed = true;
-    }
-    if (blackIdle) {
-      game.black = null;
-      changed = true;
-    }
-    if (changed && (!game.white || !game.black)) {
+  if (!isPlayingWithMoves) {
+    // If game hasn't started yet or already ended, clean board when leaving
+    if (game.status === "playing" || game.status === "waiting") {
       game.status = "waiting";
-    }
-    return changed;
-  }
-
-  // Mid-game: if one player disappears completely for 3+ min, end by abandonment
-  if (game.status === "playing" && game.moves.length > 0) {
-    const whiteAbandoned = game.white
-      ? now - getSlotLastSeen(game.white) >= MIDGAME_ABANDON_TIMEOUT_MS
-      : false;
-    const blackAbandoned = game.black
-      ? now - getSlotLastSeen(game.black) >= MIDGAME_ABANDON_TIMEOUT_MS
-      : false;
-
-    if (whiteAbandoned && blackAbandoned) {
-      game.white = null;
-      game.black = null;
-      resetBoardState(game, false);
-      return true;
-    }
-    if (whiteAbandoned) {
-      game.status = "resigned";
-      game.winner = "b";
-      game.white = null;
-      game.lastClockUpdateAt = now;
-      return true;
-    }
-    if (blackAbandoned) {
-      game.status = "resigned";
-      game.winner = "w";
-      game.black = null;
-      game.lastClockUpdateAt = now;
-      return true;
-    }
-  }
-
-  // Finished game: release whichever seat has been idle so someone new can play
-  if (isOver) {
-    if (whiteIdle) {
-      game.white = null;
-      changed = true;
-    }
-    if (blackIdle) {
-      game.black = null;
-      changed = true;
-    }
-    if (changed && (!game.white || !game.black)) {
+      game.fen = STARTING_FEN;
+      game.pgn = "";
+      game.moves = [];
+      game.lastMove = null;
+      game.turn = "w";
+      game.whiteTimeMs = game.baseTimeMs;
+      game.blackTimeMs = game.baseTimeMs;
+      game.lastClockUpdateAt = null;
+    } else if (!game.white && !game.black) {
       resetBoardState(game, false);
     }
   }
+}
 
-  return changed;
+export function extractTokenFromRequest(
+  req: Request,
+  bodyToken?: unknown
+): string | null {
+  if (typeof bodyToken === "string" && bodyToken.length > 0 && bodyToken.length <= 128) {
+    return bodyToken;
+  }
+  const headerToken = req.headers.get("x-player-token");
+  if (headerToken && headerToken.length <= 128) {
+    return headerToken;
+  }
+  const cookieHeader = req.headers.get("cookie") || "";
+  const match = cookieHeader.match(
+    new RegExp(`(?:^|;\\s*)${PLAYER_COOKIE_NAME}=([^;]+)`)
+  );
+  if (match && match[1]) {
+    try {
+      const decoded = decodeURIComponent(match[1]);
+      if (decoded.length <= 128) return decoded;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 /**
  * Touches a seated player's heartbeat timestamp if it's older than the throttle interval.
- * Returns true if the game object was modified.
  */
 export function touchPlayerHeartbeat(
   game: GameState,

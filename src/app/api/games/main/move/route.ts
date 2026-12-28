@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { Chess } from "chess.js";
 import { toPublicGame } from "@/lib/game-logic";
-import { maintainMainGame, mutateMainGame } from "@/lib/main-room";
+import {
+  extractTokenFromRequest,
+  maintainMainGame,
+  mutateMainGame,
+} from "@/lib/main-room";
 import type { PieceColor } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -18,10 +22,7 @@ export async function POST(req: Request) {
       promotion?: string;
     };
 
-    const token =
-      typeof body.token === "string" && body.token.length <= 128
-        ? body.token
-        : req.headers.get("x-player-token");
+    const token = extractTokenFromRequest(req, body.token);
     const from = typeof body.from === "string" ? body.from : "";
     const to = typeof body.to === "string" ? body.to : "";
     const promotion =
