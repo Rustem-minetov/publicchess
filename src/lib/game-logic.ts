@@ -6,8 +6,8 @@ export const STARTING_FEN = new Chess().fen();
 export const NEXT_MATCH_DELAY_MS = 5 * 1000;
 /** Show connection warning after 15s without a heartbeat during an active game. */
 export const DISCONNECT_DETECT_MS = 15 * 1000;
-/** Grace period after warning before auto-forfeit (3 minutes countdown). */
-export const DISCONNECT_GRACE_MS = 3 * 60 * 1000;
+/** Grace period after warning before auto-forfeit (15 seconds countdown). */
+export const DISCONNECT_GRACE_MS = 15 * 1000;
 export const DISCONNECT_TOTAL_MS = DISCONNECT_DETECT_MS + DISCONNECT_GRACE_MS;
 
 export function isFinishedStatus(status: GameStatus): boolean {
