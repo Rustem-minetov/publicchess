@@ -109,6 +109,10 @@ export function MainBoard() {
   const statusRef = useRef<string | null>(null);
   const movingRef = useRef(false);
   const premoveExecutingRef = useRef(false);
+  const explicitlyLeftRef = useRef(false);
+  const rejoiningRef = useRef(false);
+  const joinedRef = useRef(false);
+  const lastRejoinAttemptRef = useRef(0);
   const nextMatchLocalRef = useRef<number | null>(null);
   const disconnectForfeitLocalRef = useRef<number | null>(null);
   const hasQueueRef = useRef(false);
@@ -279,10 +283,44 @@ export function MainBoard() {
       timer = setTimeout(poll, getPollDelay());
     };
 
+    const attemptJoin = async (existingToken: string | null) => {
+      if (explicitlyLeftRef.current || rejoiningRef.current) return false;
+      rejoiningRef.current = true;
+      lastRejoinAttemptRef.current = Date.now();
+      try {
+        const joinData = await joinMainRoom(existingToken);
+        if (!active) return false;
+
+        if (joinData.token) {
+          persistToken(joinData.token);
+          tokenRef.current = joinData.token;
+        }
+
+        if (joinData.game) {
+          applyServerGame(joinData.game, true);
+        }
+
+        joinedRef.current = true;
+        errorBackoffMs = 0;
+        return true;
+      } catch {
+        errorBackoffMs = Math.min(15000, (errorBackoffMs || 2000) * 2);
+        return false;
+      } finally {
+        rejoiningRef.current = false;
+      }
+    };
+
     const poll = async () => {
       if (!active) return;
 
       if (movingRef.current) {
+        scheduleNext();
+        return;
+      }
+
+      if (!joinedRef.current && !explicitlyLeftRef.current) {
+        await attemptJoin(tokenRef.current);
         scheduleNext();
         return;
       }
@@ -308,7 +346,21 @@ export function MainBoard() {
           errorBackoffMs = 0;
           const data = await res.json();
           if (data.game && !movingRef.current) {
-            applyServerGame(data.game as PublicGameState);
+            const serverGame = data.game as PublicGameState;
+            applyServerGame(serverGame);
+
+            const notSeatedOrQueued =
+              serverGame.you !== "w" &&
+              serverGame.you !== "b" &&
+              serverGame.queuePosition === null;
+            if (
+              notSeatedOrQueued &&
+              !explicitlyLeftRef.current &&
+              !rejoiningRef.current &&
+              Date.now() - lastRejoinAttemptRef.current >= 5000
+            ) {
+              await attemptJoin(tokenRef.current);
+            }
           }
         } else {
           errorBackoffMs = Math.min(15000, (errorBackoffMs || 1500) * 2);
@@ -339,21 +391,7 @@ export function MainBoard() {
         tokenRef.current = storedToken;
       }
 
-      try {
-        const joinData = await joinMainRoom(storedToken);
-        if (!active) return;
-
-        if (joinData.token) {
-          persistToken(joinData.token);
-          tokenRef.current = joinData.token;
-        }
-
-        if (joinData.game) {
-          applyServerGame(joinData.game, true);
-        }
-      } catch {
-        errorBackoffMs = 2000;
-      }
+      await attemptJoin(storedToken);
 
       scheduleNext();
     };
@@ -536,6 +574,7 @@ export function MainBoard() {
         body: JSON.stringify({ action: "leave" }),
       });
       const data = await res.json();
+      explicitlyLeftRef.current = true;
       tokenRef.current = null;
       persistToken(null);
       setPremove(null);
