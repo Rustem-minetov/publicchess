@@ -105,6 +105,7 @@ export function MainBoard() {
 
   const tokenRef = useRef<string | null>(null);
   const versionRef = useRef<number | null>(null);
+  const createdAtRef = useRef<number | null>(null);
   const roleRef = useRef<PieceColor | "spectator" | null>(null);
   const statusRef = useRef<string | null>(null);
   const movingRef = useRef(false);
@@ -142,9 +143,13 @@ export function MainBoard() {
 
   const applyServerGame = useCallback(
     (next: PublicGameState, force = false) => {
-      // Never let a stale out-of-order response revert a newer state
+      const isDifferentGameInstance =
+        createdAtRef.current !== null && next.createdAt !== createdAtRef.current;
+
+      // Never let a stale out-of-order response revert a newer state of the same instance
       if (
         !force &&
+        !isDifferentGameInstance &&
         versionRef.current !== null &&
         next.version < versionRef.current
       ) {
@@ -152,6 +157,7 @@ export function MainBoard() {
       }
 
       const prevRole = roleRef.current;
+      createdAtRef.current = next.createdAt;
       versionRef.current = next.version;
       roleRef.current = next.you;
       statusRef.current = next.status;
@@ -175,7 +181,11 @@ export function MainBoard() {
         setDisconnectSeconds(null);
       }
 
-      if (
+      if (isDifferentGameInstance) {
+        setPremove(null);
+        setConfirmLeave(false);
+        lastSoundMoveCountRef.current = next.moves.length;
+      } else if (
         prevRole !== null &&
         prevRole !== next.you
       ) {
@@ -327,8 +337,9 @@ export function MainBoard() {
 
       try {
         const params = new URLSearchParams();
-        if (versionRef.current !== null) {
+        if (versionRef.current !== null && createdAtRef.current !== null) {
           params.set("sinceVersion", String(versionRef.current));
+          params.set("sinceCreatedAt", String(createdAtRef.current));
         }
         params.set("_t", String(Date.now()));
         const headers: Record<string, string> = {};

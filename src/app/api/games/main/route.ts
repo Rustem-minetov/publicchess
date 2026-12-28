@@ -20,6 +20,9 @@ export async function GET(req: Request) {
     const sinceVersionRaw = url.searchParams.get("sinceVersion");
     const sinceVersion =
       sinceVersionRaw !== null ? Number(sinceVersionRaw) : null;
+    const sinceCreatedAtRaw = url.searchParams.get("sinceCreatedAt");
+    const sinceCreatedAt =
+      sinceCreatedAtRaw !== null ? Number(sinceCreatedAtRaw) : null;
 
     const { game, result, now } = await mutateMainGame<{
       stateChanged: boolean;
@@ -38,7 +41,10 @@ export async function GET(req: Request) {
       !result.stateChanged &&
       sinceVersion !== null &&
       Number.isFinite(sinceVersion) &&
-      game.version === sinceVersion
+      sinceCreatedAt !== null &&
+      Number.isFinite(sinceCreatedAt) &&
+      game.version === sinceVersion &&
+      game.createdAt === sinceCreatedAt
     ) {
       return NextResponse.json(
         { unchanged: true, version: game.version, serverTime: now },
