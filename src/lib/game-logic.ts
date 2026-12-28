@@ -65,6 +65,7 @@ export function applyClockTick(game: GameState, now: number): boolean {
       game.status = "timeout";
       game.winner = "b";
       game.drawOffer = null;
+      game.takebackOffer = null;
       game.lastClockUpdateAt = now;
       game.finishedAt = now;
       return true;
@@ -77,6 +78,7 @@ export function applyClockTick(game: GameState, now: number): boolean {
       game.status = "timeout";
       game.winner = "w";
       game.drawOffer = null;
+      game.takebackOffer = null;
       game.lastClockUpdateAt = now;
       game.finishedAt = now;
       return true;
@@ -161,6 +163,7 @@ export function toPublicGame(
     hasWhite: Boolean(game.white),
     hasBlack: Boolean(game.black),
     drawOffer: game.drawOffer,
+    takebackOffer: game.status === "playing" ? (game.takebackOffer ?? null) : null,
     rematchGameId: game.rematchGameId,
     you: getViewerRole(game, viewerToken),
     spectatorCount: queue.length,

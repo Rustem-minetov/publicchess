@@ -96,12 +96,14 @@ export function MainBoard() {
   const [game, setGame] = useState<PublicGameState | null>(null);
   const [premove, setPremove] = useState<PremoveData | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [confirmResign, setConfirmResign] = useState(false);
   const [clocks, setClocks] = useState({
     white: 15 * 60 * 1000,
     black: 15 * 60 * 1000,
   });
   const [nextMatchSeconds, setNextMatchSeconds] = useState<number | null>(null);
   const [disconnectSeconds, setDisconnectSeconds] = useState<number | null>(null);
+  const movesContainerRef = useRef<HTMLDivElement | null>(null);
 
   const tokenRef = useRef<string | null>(null);
   const versionRef = useRef<number | null>(null);
@@ -184,6 +186,7 @@ export function MainBoard() {
       if (isDifferentGameInstance) {
         setPremove(null);
         setConfirmLeave(false);
+        setConfirmResign(false);
         lastSoundMoveCountRef.current = next.moves.length;
       } else if (
         prevRole !== null &&
@@ -191,13 +194,16 @@ export function MainBoard() {
       ) {
         setPremove(null);
         setConfirmLeave(false);
+        setConfirmResign(false);
       } else if (
         prevMovesCountRef.current !== null &&
-        prevMovesCountRef.current > 0 &&
-        next.moves.length === 0
+        next.moves.length < prevMovesCountRef.current
       ) {
         setPremove(null);
         setConfirmLeave(false);
+        setConfirmResign(false);
+      } else if (next.status !== "playing") {
+        setConfirmResign(false);
       }
 
       if (
@@ -565,12 +571,51 @@ export function MainBoard() {
       if (data.game) {
         setPremove(null);
         setConfirmLeave(false);
+        setConfirmResign(false);
         applyServerGame(data.game as PublicGameState, true);
       }
     } catch {
       // ignore
     }
   };
+
+  const performAction = useCallback(
+    async (
+      action:
+        | "resign"
+        | "takeback_offer"
+        | "takeback_accept"
+        | "takeback_decline"
+    ) => {
+      if (!tokenRef.current) return;
+      if (action === "resign") setConfirmResign(false);
+      try {
+        const res = await fetch("/api/games/main/action", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-player-token": tokenRef.current,
+          },
+          body: JSON.stringify({ action }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (data.game) {
+          applyServerGame(data.game as PublicGameState, res.ok);
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [applyServerGame]
+  );
+
+  // Auto-scroll move table container to the latest move without scrolling the whole page
+  useEffect(() => {
+    const el = movesContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [game?.moves.length]);
 
   const handleLeave = async () => {
     if (!tokenRef.current) return;
@@ -690,35 +735,6 @@ export function MainBoard() {
               {premove.from}→{premove.to} ×
             </button>
           )}
-
-          {isBottom && playerColor && !isGameOver && (
-            confirmLeave ? (
-              <span className="inline-flex items-center gap-1.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={handleLeave}
-                  className="text-[#E07A72] hover:text-red-300 cursor-pointer"
-                >
-                  выйти?
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmLeave(false)}
-                  className="text-zinc-500 hover:text-zinc-300 cursor-pointer"
-                >
-                  нет
-                </button>
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmLeave(true)}
-                className="text-[11px] text-zinc-600 hover:text-zinc-300 transition-colors cursor-pointer"
-              >
-                выйти
-              </button>
-            )
-          )}
         </span>
 
         <div
@@ -754,6 +770,15 @@ export function MainBoard() {
           }
           return `${loserCap} отключились — ${winnerLabel} победили`;
         }
+        if (game.endReason === "resigned") {
+          if (playerColor && game.winner === playerColor) {
+            return "Соперник сдался — победа";
+          }
+          if (playerColor && game.winner !== playerColor) {
+            return "Вы сдались — поражение";
+          }
+          return `${loserCap} сдались — ${winnerLabel} победили`;
+        }
         return `${game.winner === "w" ? "Белые" : "Чёрные"} победили`;
       case "stalemate":
         return "Пат";
@@ -764,123 +789,351 @@ export function MainBoard() {
     }
   };
 
+  const moves = game?.moves ?? [];
+  const moveRows: Array<{
+    number: number;
+    white: string;
+    black: string | null;
+    whiteIndex: number;
+    blackIndex: number | null;
+  }> = [];
+  for (let i = 0; i < moves.length; i += 2) {
+    moveRows.push({
+      number: Math.floor(i / 2) + 1,
+      white: moves[i].san,
+      black: moves[i + 1]?.san ?? null,
+      whiteIndex: i,
+      blackIndex: moves[i + 1] ? i + 1 : null,
+    });
+  }
+
+  const canRequestTakeback =
+    game?.status === "playing" &&
+    playerColor !== null &&
+    game.takebackOffer === null &&
+    moves.some((m) => m.color === playerColor);
+  const incomingTakeback =
+    game?.status === "playing" &&
+    playerColor !== null &&
+    game.takebackOffer !== null &&
+    game.takebackOffer !== playerColor;
+  const outgoingTakeback =
+    game?.status === "playing" &&
+    playerColor !== null &&
+    game.takebackOffer === playerColor;
+
   return (
-    <main className="min-h-screen w-full bg-[#111110] flex flex-col items-center justify-center p-3 sm:p-6 overflow-hidden">
-      <div className="w-full max-w-[min(90vw,74vh,640px)] mb-3 flex items-center justify-between px-0.5 gap-2">
-        <div className="flex items-center gap-2 min-w-0 select-none">
-          <h1 className="text-[13px] font-medium tracking-[0.04em] text-zinc-400 lowercase shrink-0">
-            public chess
-          </h1>
-          {game && (
+    <main className="min-h-screen w-full bg-[#111110] flex flex-col items-center justify-center p-3 sm:p-6 overflow-x-hidden">
+      <div className="w-full max-w-[min(90vw,640px)] lg:max-w-[920px] flex flex-col">
+        <div className="w-full mb-3 flex items-center justify-between px-0.5 gap-2">
+          <div className="flex items-center gap-2 min-w-0 select-none">
+            <h1 className="text-[13px] font-medium tracking-[0.04em] text-zinc-400 lowercase shrink-0">
+              public chess
+            </h1>
+            {game && (
+              <span
+                className={`text-[10px] font-mono tracking-wide lowercase px-1.5 py-0.5 rounded-[4px] border shrink-0 ${
+                  playerColor
+                    ? "bg-[#ECEAE4]/10 border-[#ECEAE4]/20 text-[#ECEAE4]"
+                    : "bg-white/[0.03] border-white/10 text-zinc-400"
+                }`}
+              >
+                {playerColor
+                  ? "игрок"
+                  : game.queuePosition
+                    ? `наблюдатель · #${game.queuePosition}`
+                    : "наблюдатель"}
+              </span>
+            )}
+          </div>
+          <span className="text-[11px] font-mono text-zinc-600 select-none flex items-center gap-2.5">
+            {showNoRedisHint && (
+              <span
+                className="text-amber-400/90"
+                title="На Vercel не подключён Upstash Redis — без него ходы и места будут сбрасываться"
+              >
+                no redis
+              </span>
+            )}
             <span
-              className={`text-[10px] font-mono tracking-wide lowercase px-1.5 py-0.5 rounded-[4px] border shrink-0 ${
-                playerColor
-                  ? "bg-[#ECEAE4]/10 border-[#ECEAE4]/20 text-[#ECEAE4]"
-                  : "bg-white/[0.03] border-white/10 text-zinc-400"
-              }`}
+              className="inline-flex items-center gap-1 text-zinc-500 tabular-nums"
+              title="Наблюдатели"
             >
-              {playerColor
-                ? "игрок"
-                : game.queuePosition
-                  ? `наблюдатель · #${game.queuePosition}`
-                  : "наблюдатель"}
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="text-zinc-600"
+                aria-hidden="true"
+              >
+                <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+              {game?.spectatorCount ?? 0}
             </span>
-          )}
+            <span className="text-zinc-700" aria-hidden="true">
+              ·
+            </span>
+            <span>15+0</span>
+          </span>
         </div>
-        <span className="text-[11px] font-mono text-zinc-600 select-none flex items-center gap-2.5">
-          {showNoRedisHint && (
-            <span
-              className="text-amber-400/90"
-              title="На Vercel не подключён Upstash Redis — без него ходы и места будут сбрасываться"
-            >
-              no redis
-            </span>
-          )}
-          <span
-            className="inline-flex items-center gap-1 text-zinc-500 tabular-nums"
-            title="Наблюдатели"
-          >
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.75"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="text-zinc-600"
-              aria-hidden="true"
-            >
-              <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
-              <circle cx="12" cy="12" r="3" />
-            </svg>
-            {game?.spectatorCount ?? 0}
-          </span>
-          <span className="text-zinc-700" aria-hidden="true">
-            ·
-          </span>
-          <span>15+0</span>
-        </span>
-      </div>
 
-      {renderClockRow(topColor, false)}
+        <div className="flex flex-col lg:flex-row items-center lg:items-stretch justify-center gap-4 lg:gap-5 w-full">
+          {/* Board + Clocks column */}
+          <div className="flex flex-col items-center w-full max-w-[min(90vw,74vh,640px)] shrink-0">
+            {renderClockRow(topColor, false)}
 
-      <div className="relative w-full max-w-[min(90vw,74vh,640px)]">
-        <ChessBoard
-          fen={
-            game?.fen ??
-            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
-          }
-          orientation={orientation}
-          playerColor={playerColor}
-          interactive={isMyTurn}
-          canPremove={game?.status === "playing" && playerColor !== null}
-          premove={premove}
-          onPremove={setPremove}
-          lastMove={game?.lastMove ?? null}
-          onMove={handleMove}
-        />
+            <div className="relative w-full">
+              <ChessBoard
+                fen={
+                  game?.fen ??
+                  "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+                }
+                orientation={orientation}
+                playerColor={playerColor}
+                interactive={isMyTurn}
+                canPremove={game?.status === "playing" && playerColor !== null}
+                premove={premove}
+                onPremove={setPremove}
+                lastMove={game?.lastMove ?? null}
+                onMove={handleMove}
+              />
 
-        {isGameOver && (
-          <div className="absolute inset-0 z-40 bg-black/55 backdrop-blur-[2px] rounded-[6px] flex items-center justify-center p-4">
-            <div className="bg-[#181817] border border-white/10 rounded-xl px-6 py-5 text-center shadow-2xl space-y-3.5">
-              <p className="text-sm font-medium tracking-wide text-[#ECEAE4]">
-                {getGameOverLabel()}
-              </p>
-              {game.nextMatchAt !== null && (
-                <p className="text-[11px] font-mono tabular-nums text-zinc-500">
-                  {nextMatchSeconds !== null && nextMatchSeconds > 0
-                    ? `следующая пара через ${nextMatchSeconds}с`
-                    : "следующая пара..."}
-                </p>
-              )}
-              {playerColor && tokenRef.current && (
-                <div className="flex items-center justify-center gap-2">
-                  {game.nextMatchAt === null && (
-                    <button
-                      type="button"
-                      onClick={handleReset}
-                      className="px-4 py-2 rounded-md bg-[#ECEAE4] hover:bg-white text-[#111110] font-medium text-xs tracking-wide transition cursor-pointer"
-                    >
-                      новая партия
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleLeave}
-                    className="px-3.5 py-2 rounded-md bg-transparent border border-white/15 hover:border-white/30 text-zinc-300 font-medium text-xs tracking-wide transition cursor-pointer"
-                  >
-                    выйти
-                  </button>
+              {isGameOver && (
+                <div className="absolute inset-0 z-40 bg-black/55 backdrop-blur-[2px] rounded-[6px] flex items-center justify-center p-4">
+                  <div className="bg-[#181817] border border-white/10 rounded-xl px-6 py-5 text-center shadow-2xl space-y-2">
+                    <p className="text-sm font-medium tracking-wide text-[#ECEAE4]">
+                      {getGameOverLabel()}
+                    </p>
+                    {game.nextMatchAt !== null && (
+                      <p className="text-[11px] font-mono tabular-nums text-zinc-500">
+                        {nextMatchSeconds !== null && nextMatchSeconds > 0
+                          ? `следующая пара через ${nextMatchSeconds}с`
+                          : "следующая пара..."}
+                      </p>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
-          </div>
-        )}
-      </div>
 
-      {renderClockRow(bottomColor, true)}
+            {renderClockRow(bottomColor, true)}
+          </div>
+
+          {/* Right sidebar: move history + all controls */}
+          <aside className="w-full max-w-[min(90vw,74vh,640px)] lg:w-[252px] lg:my-[48px] shrink-0 flex flex-col bg-[#161615] border border-white/10 rounded-[6px] overflow-hidden max-h-[360px] lg:max-h-[min(74vh,640px)]">
+            <div className="px-3 py-2 border-b border-white/[0.06] flex items-center justify-between">
+              <span className="text-[11px] font-mono uppercase tracking-[0.06em] text-zinc-500 select-none">
+                ходы
+              </span>
+              {moves.length > 0 && (
+                <span className="text-[10px] font-mono tabular-nums text-zinc-600">
+                  {moves.length}
+                </span>
+              )}
+            </div>
+
+            <div
+              ref={movesContainerRef}
+              className="flex-1 min-h-[140px] overflow-y-auto px-1.5 py-1.5 font-mono text-xs tabular-nums"
+            >
+              {moveRows.length === 0 ? (
+                <div className="h-full flex items-center justify-center py-6 text-[11px] text-zinc-600 select-none">
+                  ходов пока нет
+                </div>
+              ) : (
+                <table className="w-full border-collapse">
+                  <tbody>
+                    {moveRows.map((row) => (
+                      <tr key={row.number} className="leading-6">
+                        <td className="w-8 pl-1.5 text-zinc-600 select-none">
+                          {row.number}.
+                        </td>
+                        <td className="px-1">
+                          <span
+                            className={`inline-block w-full px-1.5 rounded-[3px] ${
+                              row.whiteIndex === moves.length - 1
+                                ? "bg-white/[0.08] text-[#ECEAE4]"
+                                : "text-zinc-300"
+                            }`}
+                          >
+                            {row.white}
+                          </span>
+                        </td>
+                        <td className="px-1">
+                          {row.black && (
+                            <span
+                              className={`inline-block w-full px-1.5 rounded-[3px] ${
+                                row.blackIndex === moves.length - 1
+                                  ? "bg-white/[0.08] text-[#ECEAE4]"
+                                  : "text-zinc-300"
+                              }`}
+                            >
+                              {row.black}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            {incomingTakeback && (
+              <div className="border-t border-white/[0.06] bg-white/[0.03] px-3 py-2.5 space-y-2">
+                <p className="text-[11px] text-zinc-300 text-center">
+                  соперник просит отмену хода
+                </p>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void performAction("takeback_accept")}
+                    className="flex-1 py-1.5 rounded-[5px] bg-[#ECEAE4] hover:bg-white text-[#111110] text-xs font-medium transition cursor-pointer"
+                  >
+                    принять
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void performAction("takeback_decline")}
+                    className="flex-1 py-1.5 rounded-[5px] bg-transparent border border-white/15 hover:border-white/30 text-zinc-300 text-xs transition cursor-pointer"
+                  >
+                    отклонить
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {outgoingTakeback && (
+              <div className="border-t border-white/[0.06] bg-white/[0.02] px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-zinc-400">запрос отмены…</span>
+                <button
+                  type="button"
+                  onClick={() => void performAction("takeback_decline")}
+                  className="text-zinc-500 hover:text-zinc-200 transition cursor-pointer"
+                >
+                  отменить
+                </button>
+              </div>
+            )}
+
+            <div className="border-t border-white/[0.06] p-2.5 flex flex-col gap-1.5">
+              {playerColor && tokenRef.current ? (
+                isGameOver ? (
+                  <>
+                    {game.nextMatchAt === null && (
+                      <button
+                        type="button"
+                        onClick={handleReset}
+                        className="w-full py-2 rounded-[5px] bg-[#ECEAE4] hover:bg-white text-[#111110] font-medium text-xs tracking-wide transition cursor-pointer"
+                      >
+                        новая партия
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleLeave}
+                      className="w-full py-2 rounded-[5px] bg-transparent border border-white/15 hover:border-white/30 text-zinc-300 text-xs tracking-wide transition cursor-pointer"
+                    >
+                      выйти
+                    </button>
+                  </>
+                ) : game?.status === "playing" ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={!canRequestTakeback}
+                      onClick={() => void performAction("takeback_offer")}
+                      className="w-full py-2 rounded-[5px] bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-35 disabled:hover:bg-white/[0.04] border border-white/10 text-zinc-200 text-xs tracking-wide transition cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      отмена хода
+                    </button>
+
+                    {confirmResign ? (
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void performAction("resign")}
+                          className="flex-1 py-2 rounded-[5px] bg-[#C44D45] hover:bg-[#D15950] text-white text-xs font-medium transition cursor-pointer"
+                        >
+                          сдаться?
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmResign(false)}
+                          className="flex-1 py-2 rounded-[5px] bg-transparent border border-white/15 hover:border-white/30 text-zinc-300 text-xs transition cursor-pointer"
+                        >
+                          нет
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmLeave(false);
+                          setConfirmResign(true);
+                        }}
+                        className="w-full py-2 rounded-[5px] bg-transparent hover:bg-[#C44D45]/15 border border-white/10 hover:border-[#C44D45]/40 text-zinc-300 hover:text-[#E89892] text-xs tracking-wide transition cursor-pointer"
+                      >
+                        сдаться
+                      </button>
+                    )}
+
+                    {confirmLeave ? (
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleLeave}
+                          className="flex-1 py-2 rounded-[5px] bg-[#C44D45]/85 hover:bg-[#C44D45] text-white text-xs font-medium transition cursor-pointer"
+                        >
+                          выйти?
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmLeave(false)}
+                          className="flex-1 py-2 rounded-[5px] bg-transparent border border-white/15 hover:border-white/30 text-zinc-300 text-xs transition cursor-pointer"
+                        >
+                          нет
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmResign(false);
+                          setConfirmLeave(true);
+                        }}
+                        className="w-full py-1.5 rounded-[5px] bg-transparent hover:bg-white/[0.04] text-zinc-500 hover:text-zinc-300 text-[11px] tracking-wide transition cursor-pointer"
+                      >
+                        выйти
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleLeave}
+                    className="w-full py-2 rounded-[5px] bg-transparent border border-white/15 hover:border-white/30 text-zinc-300 text-xs tracking-wide transition cursor-pointer"
+                  >
+                    выйти
+                  </button>
+                )
+              ) : (
+                <p className="py-1 text-center text-[11px] font-mono text-zinc-600 select-none">
+                  {game?.queuePosition
+                    ? `вы в очереди · #${game.queuePosition}`
+                    : "режим наблюдения"}
+                </p>
+              )}
+            </div>
+          </aside>
+        </div>
+      </div>
     </main>
   );
 }

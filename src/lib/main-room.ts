@@ -6,6 +6,7 @@ import {
   applyClockTick,
   isFinishedStatus,
   oppositeColor,
+  replayMoves,
 } from "./game-logic";
 import { mutateGame, type MutateResult } from "./store";
 import type { GameState, PieceColor, PlayerSlot } from "./types";
@@ -53,6 +54,7 @@ export function createMainGame(now = Date.now()): GameState {
     disconnectedSide: null,
     disconnectForfeitAt: null,
     drawOffer: null,
+    takebackOffer: null,
     rematchGameId: null,
     creatorToken: MAIN_GAME_ID,
   };
@@ -110,6 +112,7 @@ export function resetBoardState(
   game.disconnectedSide = null;
   game.disconnectForfeitAt = null;
   game.drawOffer = null;
+  game.takebackOffer = null;
   game.rematchGameId = null;
 }
 
@@ -240,6 +243,7 @@ function checkDisconnectTimeout(game: GameState, now: number): boolean {
     game.winner = oppositeColor(loser);
     game.endReason = "disconnect";
     game.drawOffer = null;
+    game.takebackOffer = null;
     game.lastClockUpdateAt = now;
     game.finishedAt = now;
     game.disconnectedSide = null;
@@ -328,6 +332,8 @@ export function leavePlayerSeat(game: GameState, color: PieceColor, now: number)
     game.status = "resigned";
     game.winner = color === "w" ? "b" : "w";
     game.endReason = "left";
+    game.drawOffer = null;
+    game.takebackOffer = null;
     game.lastClockUpdateAt = now;
     game.finishedAt = now;
     game.disconnectedSide = null;
@@ -435,6 +441,32 @@ export function touchPlayerHeartbeat(
     return { changed: true, bumpVersion: false };
   }
   return { changed: false, bumpVersion: false };
+}
+
+/**
+ * Accepts a pending takeback offer by undoing back to the requester's last move
+ * (1 ply if the requester moved last, 2 plies if the opponent already replied).
+ */
+export function applyTakeback(game: GameState, requester: PieceColor, now: number): boolean {
+  const lastIndex = [...game.moves]
+    .map((m) => m.color)
+    .lastIndexOf(requester);
+  if (lastIndex < 0) {
+    game.takebackOffer = null;
+    return false;
+  }
+
+  game.moves = game.moves.slice(0, lastIndex);
+  const chess = replayMoves(game.moves);
+  game.fen = chess.fen();
+  game.pgn = game.moves.length > 0 ? chess.pgn() : "";
+  game.turn = chess.turn();
+  const prevMove = game.moves[game.moves.length - 1] ?? null;
+  game.lastMove = prevMove ? { from: prevMove.from, to: prevMove.to } : null;
+  game.lastClockUpdateAt = game.moves.length > 0 ? now : null;
+  game.takebackOffer = null;
+  game.drawOffer = null;
+  return true;
 }
 
 export async function mutateMainGame<T>(

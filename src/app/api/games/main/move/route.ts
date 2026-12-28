@@ -149,6 +149,7 @@ export async function POST(req: Request) {
       });
       g.pgn = chess.pgn();
       g.drawOffer = null;
+      g.takebackOffer = null;
 
       if (chess.isCheckmate()) {
         g.status = "checkmate";

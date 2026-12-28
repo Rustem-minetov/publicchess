@@ -53,6 +53,7 @@ export interface GameState {
   disconnectedSide?: PieceColor | null;
   disconnectForfeitAt?: number | null;
   drawOffer: PieceColor | null;
+  takebackOffer?: PieceColor | null;
   rematchGameId: string | null;
   creatorToken: string;
 }
@@ -79,6 +80,7 @@ export interface PublicGameState {
   hasWhite: boolean;
   hasBlack: boolean;
   drawOffer: PieceColor | null;
+  takebackOffer: PieceColor | null;
   rematchGameId: string | null;
   you: PieceColor | "spectator" | null;
   spectatorCount: number;

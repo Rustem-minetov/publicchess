@@ -412,3 +412,101 @@ describe("End-to-end room scenarios", () => {
     expect(rejoined.game.spectatorCount).toBe(1);
   });
 });
+
+describe("Resign and takeback actions", () => {
+  it("resign ends the game with endReason='resigned' while keeping both players seated", async () => {
+    const w = await (await joinMain(makeJsonReq("http://test/api/games/main", "POST", {}))).json();
+    const b = await (await joinMain(makeJsonReq("http://test/api/games/main", "POST", {}))).json();
+
+    await moveMain(
+      makeJsonReq("http://test/api/games/main/move", "POST", { from: "e2", to: "e4" }, w.token)
+    );
+
+    const res = await actionMain(
+      makeJsonReq("http://test/api/games/main/action", "POST", { action: "resign" }, w.token)
+    );
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.game.status).toBe("resigned");
+    expect(data.game.endReason).toBe("resigned");
+    expect(data.game.winner).toBe("b");
+    expect(data.game.hasWhite).toBe(true);
+    expect(data.game.hasBlack).toBe(true);
+    expect(data.game.you).toBe("w");
+
+    const bView = await (
+      await getMain(makeJsonReq("http://test/api/games/main", "GET", undefined, b.token))
+    ).json();
+    expect(bView.game.you).toBe("b");
+    expect(bView.game.winner).toBe("b");
+  });
+
+  it("takeback requires opponent approval and undoes 1 ply (no reply) or 2 plies (after reply)", async () => {
+    const w = await (await joinMain(makeJsonReq("http://test/api/games/main", "POST", {}))).json();
+    const b = await (await joinMain(makeJsonReq("http://test/api/games/main", "POST", {}))).json();
+
+    // Cannot request takeback with no moves
+    const emptyReq = await actionMain(
+      makeJsonReq("http://test/api/games/main/action", "POST", { action: "takeback_offer" }, w.token)
+    );
+    expect(emptyReq.status).toBe(409);
+
+    // White plays 1. e4 -> offers takeback -> self-accept rejected -> Black accepts (1 ply undone)
+    await moveMain(
+      makeJsonReq("http://test/api/games/main/move", "POST", { from: "e2", to: "e4" }, w.token)
+    );
+    const offer1 = await actionMain(
+      makeJsonReq("http://test/api/games/main/action", "POST", { action: "takeback_offer" }, w.token)
+    );
+    expect(offer1.status).toBe(200);
+    expect((await offer1.json()).game.takebackOffer).toBe("w");
+
+    const selfAccept = await actionMain(
+      makeJsonReq("http://test/api/games/main/action", "POST", { action: "takeback_accept" }, w.token)
+    );
+    expect(selfAccept.status).toBe(409);
+
+    const accept1 = await actionMain(
+      makeJsonReq("http://test/api/games/main/action", "POST", { action: "takeback_accept" }, b.token)
+    );
+    expect(accept1.status).toBe(200);
+    const after1 = (await accept1.json()).game;
+    expect(after1.moves).toHaveLength(0);
+    expect(after1.turn).toBe("w");
+    expect(after1.takebackOffer).toBeNull();
+    expect(after1.pgn).toBe("");
+
+    // White plays 1. e4, Black plays 1... e5 -> White offers -> Black declines
+    await moveMain(
+      makeJsonReq("http://test/api/games/main/move", "POST", { from: "e2", to: "e4" }, w.token)
+    );
+    await moveMain(
+      makeJsonReq("http://test/api/games/main/move", "POST", { from: "e7", to: "e5" }, b.token)
+    );
+    await actionMain(
+      makeJsonReq("http://test/api/games/main/action", "POST", { action: "takeback_offer" }, w.token)
+    );
+    const decline = await actionMain(
+      makeJsonReq("http://test/api/games/main/action", "POST", { action: "takeback_decline" }, b.token)
+    );
+    expect(decline.status).toBe(200);
+    const afterDecline = (await decline.json()).game;
+    expect(afterDecline.moves).toHaveLength(2);
+    expect(afterDecline.takebackOffer).toBeNull();
+
+    // White offers again -> Black accepts -> 2 plies undone back to White's turn
+    await actionMain(
+      makeJsonReq("http://test/api/games/main/action", "POST", { action: "takeback_offer" }, w.token)
+    );
+    const accept2 = await actionMain(
+      makeJsonReq("http://test/api/games/main/action", "POST", { action: "takeback_accept" }, b.token)
+    );
+    expect(accept2.status).toBe(200);
+    const after2 = (await accept2.json()).game;
+    expect(after2.moves).toHaveLength(0);
+    expect(after2.turn).toBe("w");
+    expect(after2.takebackOffer).toBeNull();
+    expect(after2.lastMove).toBeNull();
+  });
+});
+
