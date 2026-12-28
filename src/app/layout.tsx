@@ -14,7 +14,6 @@ const jetbrainsMono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: "public chess",
-  description: "Минималистичная шахматная доска. Первые двое играют, остальные смотрят.",
 };
 
 export default function RootLayout({
