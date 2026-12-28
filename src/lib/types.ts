@@ -23,6 +23,7 @@ export interface PlayerSlot {
   token: string;
   name: string;
   joinedAt: number;
+  lastSeenAt: number;
 }
 
 export interface GameState {
@@ -74,14 +75,3 @@ export interface PublicGameState {
   serverTime: number;
   storageMode: "redis" | "memory";
 }
-
-export interface SavedGameSummary {
-  id: string;
-  color: PieceColor;
-  token: string;
-  name: string;
-  createdAt: number;
-  baseMinutes: number;
-  incrementSeconds: number;
-}
-

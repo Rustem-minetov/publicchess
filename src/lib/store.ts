@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import type { GameState } from "./types";
 
-const GAME_TTL_SECONDS = 60 * 60 * 24; // 24 hours
+const GAME_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 function getRedisConfig(): { url: string; token: string } | null {
   const url =
@@ -30,16 +30,6 @@ function getMemoryMap(): Map<string, GameState> {
   return globalStore.__CHESS_GAMES__;
 }
 
-function cleanupMemoryMap(map: Map<string, GameState>) {
-  if (map.size < 200) return;
-  const cutoff = Date.now() - GAME_TTL_SECONDS * 1000;
-  for (const [id, game] of map.entries()) {
-    if (game.createdAt < cutoff) {
-      map.delete(id);
-    }
-  }
-}
-
 async function redisCommand<T = unknown>(
   args: (string | number)[]
 ): Promise<T | null> {
@@ -60,27 +50,41 @@ async function redisCommand<T = unknown>(
     throw new Error(`Redis error: ${res.status} ${res.statusText}`);
   }
 
-  const data = (await res.json()) as { result: T };
+  const data = (await res.json()) as { result?: T; error?: string };
+  if (data.error) {
+    throw new Error(`Redis command error: ${data.error}`);
+  }
   return data.result ?? null;
 }
 
-export function generateGameId(): string {
-  // Short, clean, URL-friendly room code (8 chars)
-  const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
-  const bytes = crypto.randomBytes(8);
-  let id = "";
-  for (let i = 0; i < 8; i++) {
-    id += alphabet[bytes[i] % alphabet.length];
-  }
-  return id;
-}
+const CAS_LUA = `
+local current = redis.call("GET", KEYS[1])
+local expected = tonumber(ARGV[1])
+if not current then
+  if expected == 0 then
+    redis.call("SET", KEYS[1], ARGV[2], "EX", tonumber(ARGV[3]))
+    return 1
+  end
+  return 0
+end
+local ok, decoded = pcall(cjson.decode, current)
+if not ok or not decoded or tonumber(decoded.version) ~= expected then
+  return 0
+end
+redis.call("SET", KEYS[1], ARGV[2], "EX", tonumber(ARGV[3]))
+return 1
+`;
 
 export function generatePlayerToken(): string {
   return crypto.randomBytes(24).toString("base64url");
 }
 
 function gameKey(id: string): string {
-  return `rapidchess:game:${id.toLowerCase()}`;
+  return `publicchess:game:${id.toLowerCase()}`;
+}
+
+function cloneGame(game: GameState): GameState {
+  return JSON.parse(JSON.stringify(game)) as GameState;
 }
 
 export async function getGame(id: string): Promise<GameState | null> {
@@ -98,27 +102,105 @@ export async function getGame(id: string): Promise<GameState | null> {
   }
 
   const map = getMemoryMap();
-  return map.get(normalizedId) ?? null;
+  const found = map.get(normalizedId);
+  return found ? cloneGame(found) : null;
 }
 
-export async function saveGame(game: GameState): Promise<GameState> {
-  const normalizedId = game.id.trim().toLowerCase();
-  game.id = normalizedId;
+/**
+ * Atomically writes `nextGame` only if the stored version matches `expectedVersion`.
+ * Pass `expectedVersion = 0` to create a new record only if it does not exist.
+ */
+export async function compareAndSwapGame(
+  id: string,
+  expectedVersion: number,
+  nextGame: GameState
+): Promise<boolean> {
+  const normalizedId = id.trim().toLowerCase();
+  nextGame.id = normalizedId;
 
   if (getRedisConfig()) {
-    await redisCommand([
-      "SET",
+    const result = await redisCommand<number>([
+      "EVAL",
+      CAS_LUA,
+      1,
       gameKey(normalizedId),
-      JSON.stringify(game),
-      "EX",
+      expectedVersion,
+      JSON.stringify(nextGame),
       GAME_TTL_SECONDS,
     ]);
-    return game;
+    return result === 1;
   }
 
   const map = getMemoryMap();
-  cleanupMemoryMap(map);
-  map.set(normalizedId, game);
-  return game;
+  const current = map.get(normalizedId);
+  if (!current) {
+    if (expectedVersion !== 0) return false;
+    map.set(normalizedId, cloneGame(nextGame));
+    return true;
+  }
+
+  if (current.version !== expectedVersion) return false;
+  map.set(normalizedId, cloneGame(nextGame));
+  return true;
 }
 
+export interface MutateResult<T> {
+  game: GameState;
+  result: T;
+  now: number;
+}
+
+/**
+ * Atomic read-modify-write helper with optimistic retry loop.
+ * Uses Redis Lua CAS when Redis is configured, preventing lost updates
+ * when multiple visitors join, move, or poll simultaneously.
+ */
+export async function mutateGame<T>(
+  id: string,
+  createInitial: (now: number) => GameState,
+  mutator: (
+    game: GameState,
+    now: number
+  ) => { changed: boolean; bumpVersion?: boolean; result: T },
+  maxRetries = 6
+): Promise<MutateResult<T>> {
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    const now = Date.now();
+    const existing = await getGame(id);
+
+    if (!existing) {
+      const initial = createInitial(now);
+      const outcome = mutator(initial, now);
+      if (outcome.changed && outcome.bumpVersion !== false) {
+        initial.version += 1;
+      }
+      const saved = await compareAndSwapGame(id, 0, initial);
+      if (saved) {
+        return { game: initial, result: outcome.result, now };
+      }
+      continue;
+    }
+
+    const expectedVersion = existing.version;
+    const outcome = mutator(existing, now);
+
+    if (!outcome.changed) {
+      return { game: existing, result: outcome.result, now };
+    }
+
+    if (outcome.bumpVersion !== false) {
+      existing.version += 1;
+    } else {
+      // Heartbeat-only writes still advance version? No, keep version unchanged
+      // by swapping directly only when expectedVersion matches.
+      existing.version = expectedVersion;
+    }
+
+    const saved = await compareAndSwapGame(id, expectedVersion, existing);
+    if (saved) {
+      return { game: existing, result: outcome.result, now };
+    }
+  }
+
+  throw new Error("Conflict while updating game state, please retry");
+}

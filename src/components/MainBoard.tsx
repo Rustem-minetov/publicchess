@@ -7,7 +7,39 @@ import { formatClock, oppositeColor } from "@/lib/game-logic";
 import { playSound } from "@/lib/sounds";
 import type { PieceColor, PublicGameState } from "@/lib/types";
 
-const TOKEN_KEY = "rapidchess:main_token";
+const TOKEN_KEY = "publicchess:main_token";
+
+interface JoinResponse {
+  game?: PublicGameState;
+  token?: string | null;
+  role?: PieceColor | "spectator";
+}
+
+// Single-flight guard so React Strict Mode double-mount in dev
+// cannot claim both White and Black from a single tab.
+let inFlightJoin: Promise<JoinResponse> | null = null;
+
+function joinMainRoom(existingToken: string | null): Promise<JoinResponse> {
+  if (inFlightJoin) return inFlightJoin;
+
+  inFlightJoin = fetch("/api/games/main", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: existingToken || undefined }),
+    cache: "no-store",
+  })
+    .then(async (res) => {
+      if (!res.ok) throw new Error("Join failed");
+      return (await res.json()) as JoinResponse;
+    })
+    .finally(() => {
+      setTimeout(() => {
+        inFlightJoin = null;
+      }, 300);
+    });
+
+  return inFlightJoin;
+}
 
 export function MainBoard() {
   const [game, setGame] = useState<PublicGameState | null>(null);
@@ -19,6 +51,10 @@ export function MainBoard() {
 
   const tokenRef = useRef<string | null>(null);
   const versionRef = useRef<number | null>(null);
+  const roleRef = useRef<PieceColor | "spectator" | null>(null);
+  const statusRef = useRef<string | null>(null);
+  const movingRef = useRef(false);
+  const premoveExecutingRef = useRef(false);
   const clockSyncRef = useRef<{
     whiteTimeMs: number;
     blackTimeMs: number;
@@ -30,114 +66,192 @@ export function MainBoard() {
   const prevMovesCountRef = useRef<number | null>(null);
   const prevStatusRef = useRef<string | null>(null);
 
-  const applyServerGame = useCallback((next: PublicGameState) => {
-    versionRef.current = next.version;
-    clockSyncRef.current = {
-      whiteTimeMs: next.whiteTimeMs,
-      blackTimeMs: next.blackTimeMs,
-      turn: next.turn,
-      status: next.status,
-      movesCount: next.moves.length,
-      syncedAtLocal: performance.now(),
-    };
-    setClocks({ white: next.whiteTimeMs, black: next.blackTimeMs });
-
-    const prevCount = prevMovesCountRef.current;
-    const prevStatus = prevStatusRef.current;
-
-    if (prevStatus === "waiting" && next.status === "playing") {
-      playSound("start", true);
-    } else if (
-      prevStatus === "playing" &&
-      next.status !== "playing" &&
-      next.status !== "waiting"
-    ) {
-      playSound("end", true);
-    } else if (prevCount !== null && next.moves.length > prevCount) {
-      const last = next.moves[next.moves.length - 1];
-      if (last.san.includes("#") || last.san.includes("+")) {
-        playSound("check", true);
-      } else if (last.san.startsWith("O-O")) {
-        playSound("castle", true);
-      } else if (last.captured) {
-        playSound("capture", true);
-      } else {
-        playSound("move", true);
+  const applyServerGame = useCallback(
+    (next: PublicGameState, force = false) => {
+      // Never let a stale out-of-order response revert a newer state
+      if (
+        !force &&
+        versionRef.current !== null &&
+        next.version < versionRef.current
+      ) {
+        return;
       }
-    }
 
-    prevMovesCountRef.current = next.moves.length;
-    prevStatusRef.current = next.status;
-    setGame(next);
-  }, []);
+      versionRef.current = next.version;
+      roleRef.current = next.you;
+      statusRef.current = next.status;
 
-  // Auto-seat on first visit + start live polling
+      // If our stored token was released (e.g. idle timeout), drop it cleanly
+      if (next.you === "spectator" && tokenRef.current) {
+        tokenRef.current = null;
+        try {
+          localStorage.removeItem(TOKEN_KEY);
+        } catch {
+          // ignore storage errors
+        }
+      }
+
+      clockSyncRef.current = {
+        whiteTimeMs: next.whiteTimeMs,
+        blackTimeMs: next.blackTimeMs,
+        turn: next.turn,
+        status: next.status,
+        movesCount: next.moves.length,
+        syncedAtLocal: performance.now(),
+      };
+      setClocks({ white: next.whiteTimeMs, black: next.blackTimeMs });
+
+      const prevCount = prevMovesCountRef.current;
+      const prevStatus = prevStatusRef.current;
+
+      if (prevStatus === "waiting" && next.status === "playing") {
+        playSound("start", true);
+      } else if (
+        prevStatus === "playing" &&
+        next.status !== "playing" &&
+        next.status !== "waiting"
+      ) {
+        playSound("end", true);
+      } else if (prevCount !== null && next.moves.length > prevCount) {
+        const last = next.moves[next.moves.length - 1];
+        if (last.san.includes("#") || last.san.includes("+")) {
+          playSound("check", true);
+        } else if (last.san.startsWith("O-O")) {
+          playSound("castle", true);
+        } else if (last.captured) {
+          playSound("capture", true);
+        } else {
+          playSound("move", true);
+        }
+      }
+
+      prevMovesCountRef.current = next.moves.length;
+      prevStatusRef.current = next.status;
+      setGame(next);
+    },
+    []
+  );
+
+  // Auto-seat on visit + smart visibility-aware polling
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let errorBackoffMs = 0;
 
-    const initAndPoll = async () => {
-      const storedToken = localStorage.getItem(TOKEN_KEY);
+    const getPollDelay = () => {
+      if (errorBackoffMs > 0) return errorBackoffMs;
+      const status = statusRef.current;
+      if (status === "waiting") return 2000;
+      if (status && status !== "playing") return 4000;
+      return roleRef.current === "w" || roleRef.current === "b" ? 1200 : 2000;
+    };
 
-      // Automatically claim one of the first 2 seats (or become spectator)
+    const scheduleNext = () => {
+      if (!active) return;
+      if (timer) clearTimeout(timer);
+      if (document.visibilityState === "hidden") return;
+      timer = setTimeout(poll, getPollDelay());
+    };
+
+    const poll = async () => {
+      if (!active) return;
+      if (document.visibilityState === "hidden") return;
+
+      // Skip poll while a move request is in flight so optimistic UI doesn't flicker
+      if (movingRef.current) {
+        scheduleNext();
+        return;
+      }
+
       try {
-        const joinRes = await fetch("/api/games/main", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ token: storedToken || undefined }),
+        const params = new URLSearchParams();
+        if (versionRef.current !== null) {
+          params.set("sinceVersion", String(versionRef.current));
+        }
+        const headers: Record<string, string> = {};
+        if (tokenRef.current) {
+          headers["x-player-token"] = tokenRef.current;
+        }
+
+        const res = await fetch(`/api/games/main?${params.toString()}`, {
+          headers,
           cache: "no-store",
         });
-        const joinData = await joinRes.json();
+        if (!active) return;
+
+        if (res.ok) {
+          errorBackoffMs = 0;
+          const data = await res.json();
+          if (data.game && !movingRef.current) {
+            applyServerGame(data.game as PublicGameState);
+          }
+        } else {
+          errorBackoffMs = Math.min(15000, (errorBackoffMs || 1500) * 2);
+        }
+      } catch {
+        errorBackoffMs = Math.min(15000, (errorBackoffMs || 1500) * 2);
+      }
+
+      scheduleNext();
+    };
+
+    const handleVisibilityChange = () => {
+      if (!active) return;
+      if (document.visibilityState === "visible") {
+        errorBackoffMs = 0;
+        if (timer) clearTimeout(timer);
+        poll();
+      } else if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    const init = async () => {
+      let storedToken: string | null = null;
+      try {
+        storedToken = localStorage.getItem(TOKEN_KEY);
+      } catch {
+        storedToken = null;
+      }
+
+      try {
+        const joinData = await joinMainRoom(storedToken);
         if (!active) return;
 
         if (joinData.token) {
-          localStorage.setItem(TOKEN_KEY, joinData.token);
+          try {
+            localStorage.setItem(TOKEN_KEY, joinData.token);
+          } catch {
+            // ignore
+          }
           tokenRef.current = joinData.token;
         } else {
+          try {
+            localStorage.removeItem(TOKEN_KEY);
+          } catch {
+            // ignore
+          }
           tokenRef.current = null;
         }
 
         if (joinData.game) {
-          applyServerGame(joinData.game as PublicGameState);
+          applyServerGame(joinData.game, true);
         }
       } catch {
-        // Retry in poll loop
+        errorBackoffMs = 2000;
       }
 
-      const poll = async () => {
-        if (!active) return;
-        try {
-          const params = new URLSearchParams();
-          if (tokenRef.current) params.set("token", tokenRef.current);
-          if (versionRef.current !== null) {
-            params.set("sinceVersion", String(versionRef.current));
-          }
-
-          const res = await fetch(`/api/games/main?${params.toString()}`, {
-            cache: "no-store",
-          });
-          if (!active) return;
-          if (res.ok) {
-            const data = await res.json();
-            if (data.game) {
-              applyServerGame(data.game as PublicGameState);
-            }
-          }
-        } catch {
-          // Ignore transient network errors
-        }
-
-        if (!active) return;
-        timer = setTimeout(poll, 700);
-      };
-
-      timer = setTimeout(poll, 700);
+      scheduleNext();
     };
 
-    initAndPoll();
+    init();
 
     return () => {
       active = false;
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       if (timer) clearTimeout(timer);
     };
   }, [applyServerGame]);
@@ -172,6 +286,7 @@ export function MainBoard() {
     async (from: string, to: string, promotion?: "q" | "r" | "b" | "n") => {
       if (!game || !tokenRef.current) return;
       setPremove(null);
+      movingRef.current = true;
 
       const prevGame = game;
       try {
@@ -186,19 +301,17 @@ export function MainBoard() {
           });
         }
       } catch {
-        // Server validates
+        // Server validates authoritatively
       }
 
       try {
         const res = await fetch("/api/games/main/move", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            token: tokenRef.current,
-            from,
-            to,
-            promotion,
-          }),
+          headers: {
+            "Content-Type": "application/json",
+            "x-player-token": tokenRef.current,
+          },
+          body: JSON.stringify({ from, to, promotion }),
         });
         const data = await res.json();
         if (data.game) {
@@ -208,6 +321,8 @@ export function MainBoard() {
         }
       } catch {
         setGame(prevGame);
+      } finally {
+        movingRef.current = false;
       }
     },
     [game, applyServerGame]
@@ -215,7 +330,9 @@ export function MainBoard() {
 
   // Auto-execute queued premove when turn flips to us
   useEffect(() => {
-    if (!game || !premove || !tokenRef.current) return;
+    if (!game || !premove || !tokenRef.current || premoveExecutingRef.current) {
+      return;
+    }
     const playerColor: PieceColor | null =
       game.you === "w" || game.you === "b" ? game.you : null;
 
@@ -227,6 +344,7 @@ export function MainBoard() {
     if (game.turn !== playerColor) return;
 
     const pending = premove;
+    premoveExecutingRef.current = true;
     setPremove(null);
 
     try {
@@ -237,10 +355,12 @@ export function MainBoard() {
         promotion: pending.promotion || "q",
       });
       if (valid) {
-        handleMove(pending.from, pending.to, pending.promotion || "q");
+        void handleMove(pending.from, pending.to, pending.promotion || "q");
       }
     } catch {
       // Cancelled if illegal
+    } finally {
+      premoveExecutingRef.current = false;
     }
   }, [game, premove, handleMove]);
 
@@ -249,13 +369,16 @@ export function MainBoard() {
     try {
       const res = await fetch("/api/games/main/action", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: tokenRef.current, action: "reset" }),
+        headers: {
+          "Content-Type": "application/json",
+          "x-player-token": tokenRef.current,
+        },
+        body: JSON.stringify({ action: "reset" }),
       });
       const data = await res.json();
       if (data.game) {
         setPremove(null);
-        applyServerGame(data.game as PublicGameState);
+        applyServerGame(data.game as PublicGameState, true);
       }
     } catch {
       // ignore

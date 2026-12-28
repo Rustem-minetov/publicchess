@@ -1,67 +1,36 @@
 import { NextResponse } from "next/server";
+import { generatePlayerToken } from "@/lib/store";
+import { toPublicGame } from "@/lib/game-logic";
 import {
-  generatePlayerToken,
-  getGame,
-  saveGame,
-} from "@/lib/store";
-import { STARTING_FEN, applyClockTick, toPublicGame } from "@/lib/game-logic";
-import type { GameState } from "@/lib/types";
+  maintainMainGame,
+  mutateMainGame,
+  touchPlayerHeartbeat,
+} from "@/lib/main-room";
 
 export const dynamic = "force-dynamic";
-
-export const MAIN_GAME_ID = "main";
-const BASE_TIME_MS = 15 * 60 * 1000;
-
-export async function getOrCreateMainGame(now = Date.now()): Promise<GameState> {
-  const existing = await getGame(MAIN_GAME_ID);
-  if (existing) return existing;
-
-  const created: GameState = {
-    id: MAIN_GAME_ID,
-    version: 1,
-    createdAt: now,
-    baseTimeMs: BASE_TIME_MS,
-    incrementMs: 0,
-    fen: STARTING_FEN,
-    pgn: "",
-    moves: [],
-    lastMove: null,
-    turn: "w",
-    status: "waiting",
-    winner: null,
-    whiteTimeMs: BASE_TIME_MS,
-    blackTimeMs: BASE_TIME_MS,
-    lastClockUpdateAt: null,
-    white: null,
-    black: null,
-    drawOffer: null,
-    rematchGameId: null,
-    creatorToken: "main",
-  };
-
-  await saveGame(created);
-  return created;
-}
 
 export async function GET(req: Request) {
   try {
     const url = new URL(req.url);
-    const token =
-      req.headers.get("x-player-token") || url.searchParams.get("token");
+    const token = req.headers.get("x-player-token");
     const sinceVersionRaw = url.searchParams.get("sinceVersion");
     const sinceVersion =
       sinceVersionRaw !== null ? Number(sinceVersionRaw) : null;
 
-    const now = Date.now();
-    const game = await getOrCreateMainGame(now);
-
-    const timedOut = applyClockTick(game, now);
-    if (timedOut) {
-      await saveGame(game);
-    }
+    const { game, result, now } = await mutateMainGame<{
+      stateChanged: boolean;
+    }>((g, ts) => {
+      const stateChanged = maintainMainGame(g, ts);
+      const heartbeatChanged = touchPlayerHeartbeat(g, token, ts);
+      return {
+        changed: stateChanged || heartbeatChanged,
+        bumpVersion: stateChanged,
+        result: { stateChanged },
+      };
+    });
 
     if (
-      !timedOut &&
+      !result.stateChanged &&
       sinceVersion !== null &&
       Number.isFinite(sinceVersion) &&
       game.version === sinceVersion
@@ -87,66 +56,90 @@ export async function POST(req: Request) {
     const body = (await req.json().catch(() => ({}))) as {
       token?: string;
     };
+    const incomingToken =
+      typeof body.token === "string" && body.token.length <= 128
+        ? body.token
+        : req.headers.get("x-player-token");
 
-    const now = Date.now();
-    const game = await getOrCreateMainGame(now);
+    const { game, result, now } = await mutateMainGame<{
+      role: "w" | "b" | "spectator";
+      token: string | null;
+    }>((g, ts) => {
+      const stateChanged = maintainMainGame(g, ts);
 
-    // Existing player keeps their seat
-    if (body.token && game.white?.token === body.token) {
-      return NextResponse.json({
-        game: toPublicGame(game, body.token, now),
-        token: body.token,
-        role: "w",
-      });
-    }
-    if (body.token && game.black?.token === body.token) {
-      return NextResponse.json({
-        game: toPublicGame(game, body.token, now),
-        token: body.token,
-        role: "b",
-      });
-    }
-
-    // First two visitors automatically become White and Black
-    if (!game.white) {
-      const newToken = generatePlayerToken();
-      game.white = { token: newToken, name: "Белые", joinedAt: now };
-      if (game.black && game.status === "waiting") {
-        game.status = "playing";
+      // Existing player keeps their seat
+      if (incomingToken && g.white?.token === incomingToken) {
+        g.white.lastSeenAt = ts;
+        return {
+          changed: true,
+          bumpVersion: stateChanged,
+          result: { role: "w" as const, token: incomingToken },
+        };
       }
-      game.version += 1;
-      await saveGame(game);
-      return NextResponse.json({
-        game: toPublicGame(game, newToken, now),
-        token: newToken,
-        role: "w",
-      });
-    }
-
-    if (!game.black) {
-      const newToken = generatePlayerToken();
-      game.black = { token: newToken, name: "Чёрные", joinedAt: now };
-      if (game.white && game.status === "waiting") {
-        game.status = "playing";
+      if (incomingToken && g.black?.token === incomingToken) {
+        g.black.lastSeenAt = ts;
+        return {
+          changed: true,
+          bumpVersion: stateChanged,
+          result: { role: "b" as const, token: incomingToken },
+        };
       }
-      game.version += 1;
-      await saveGame(game);
-      return NextResponse.json({
-        game: toPublicGame(game, newToken, now),
-        token: newToken,
-        role: "b",
-      });
-    }
 
-    // Everyone else is a spectator
-    return NextResponse.json({
-      game: toPublicGame(game, null, now),
-      token: null,
-      role: "spectator",
+      // First two active visitors automatically take White and Black
+      if (!g.white) {
+        const newToken = generatePlayerToken();
+        g.white = {
+          token: newToken,
+          name: "белые",
+          joinedAt: ts,
+          lastSeenAt: ts,
+        };
+        if (g.black && g.status === "waiting") {
+          g.status = "playing";
+        }
+        return {
+          changed: true,
+          bumpVersion: true,
+          result: { role: "w" as const, token: newToken },
+        };
+      }
+
+      if (!g.black) {
+        const newToken = generatePlayerToken();
+        g.black = {
+          token: newToken,
+          name: "чёрные",
+          joinedAt: ts,
+          lastSeenAt: ts,
+        };
+        if (g.white && g.status === "waiting") {
+          g.status = "playing";
+        }
+        return {
+          changed: true,
+          bumpVersion: true,
+          result: { role: "b" as const, token: newToken },
+        };
+      }
+
+      // Everyone else is a spectator
+      return {
+        changed: stateChanged,
+        bumpVersion: stateChanged,
+        result: { role: "spectator" as const, token: null as string | null },
+      };
     });
+
+    return NextResponse.json(
+      {
+        game: toPublicGame(game, result.token, now),
+        token: result.token,
+        role: result.role,
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
   } catch (err) {
     console.error("Failed to seat player:", err);
     return NextResponse.json({ error: "Ошибка подключения" }, { status: 500 });
   }
 }
-

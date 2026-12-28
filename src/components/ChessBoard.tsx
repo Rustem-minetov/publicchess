@@ -289,7 +289,6 @@ export function ChessBoard({
     square: Square;
     color: DrawingColor;
   } | null>(null);
-  const boardRef = useRef<HTMLDivElement | null>(null);
 
   const chess = useMemo(() => {
     try {
@@ -545,9 +544,8 @@ export function ChessBoard({
 
   return (
     <div
-      ref={boardRef}
       onContextMenu={(e) => e.preventDefault()}
-      className="relative select-none w-full max-w-[640px] aspect-square rounded-[6px] overflow-hidden border border-white/10 shadow-[0_20px_60px_rgba(0,0,0,0.45)]"
+      className="relative select-none w-full max-w-[640px] aspect-square rounded-[6px] overflow-hidden border border-white/10 shadow-[0_20px_60px_rgba(0,0,0,0.45)] touch-manipulation"
     >
       <div className="grid grid-cols-8 grid-rows-8 w-full h-full">
         {displayRanks.map((rank, rIdx) =>
@@ -592,9 +590,7 @@ export function ChessBoard({
                 data-square={square}
                 onClick={() => handleSquareClick(square, cell)}
                 onMouseDown={(e) => {
-                  if (e.button === 0) {
-                    // Only clear drawings on left-down when not starting a right-drag
-                  } else if (e.button === 2) {
+                  if (e.button === 2) {
                     handleRightMouseDown(e, square);
                   }
                 }}
@@ -655,7 +651,7 @@ export function ChessBoard({
                       color: isPremoveSquare
                         ? "#fff"
                         : isLast
-                          ? "#556b2f"
+                          ? "#57523A"
                           : labelColor,
                     }}
                   >
@@ -671,7 +667,7 @@ export function ChessBoard({
                       color: isPremoveSquare
                         ? "#fff"
                         : isLast
-                          ? "#556b2f"
+                          ? "#57523A"
                           : labelColor,
                     }}
                   >

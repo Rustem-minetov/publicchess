@@ -31,7 +31,6 @@ export function applyClockTick(game: GameState, now: number): boolean {
       game.winner = "b";
       game.drawOffer = null;
       game.lastClockUpdateAt = now;
-      game.version += 1;
       return true;
     }
     return false;
@@ -43,7 +42,6 @@ export function applyClockTick(game: GameState, now: number): boolean {
       game.winner = "w";
       game.drawOffer = null;
       game.lastClockUpdateAt = now;
-      game.version += 1;
       return true;
     }
     return false;
