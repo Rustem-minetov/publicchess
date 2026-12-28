@@ -6,6 +6,13 @@ export const MAIN_GAME_ID = "main";
 export const MAIN_BASE_TIME_MS = 15 * 60 * 1000;
 export const PLAYER_COOKIE_NAME = "publicchess_token";
 
+export const NO_STORE_HEADERS = {
+  "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+  "CDN-Cache-Control": "no-store",
+  "Vercel-CDN-Cache-Control": "no-store",
+  Pragma: "no-cache",
+} as const;
+
 /** Throttle Redis heartbeat writes to at most once every 30s per player. */
 export const HEARTBEAT_WRITE_INTERVAL_MS = 30 * 1000;
 

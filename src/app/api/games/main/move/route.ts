@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { Chess } from "chess.js";
 import { toPublicGame } from "@/lib/game-logic";
 import {
+  NO_STORE_HEADERS,
   extractTokenFromRequest,
   maintainMainGame,
   mutateMainGame,
@@ -166,13 +167,13 @@ export async function POST(req: Request) {
     if (!result.ok) {
       return NextResponse.json(
         { error: result.error, game: toPublicGame(game, token, now) },
-        { status: result.status, headers: { "Cache-Control": "no-store" } }
+        { status: result.status, headers: NO_STORE_HEADERS }
       );
     }
 
     return NextResponse.json(
       { game: toPublicGame(game, token, now) },
-      { headers: { "Cache-Control": "no-store" } }
+      { headers: NO_STORE_HEADERS }
     );
   } catch (err) {
     console.error("Failed to make move:", err);

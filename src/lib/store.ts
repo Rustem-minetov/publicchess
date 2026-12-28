@@ -4,14 +4,27 @@ import type { GameState } from "./types";
 const GAME_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 function getRedisConfig(): { url: string; token: string } | null {
-  const url =
+  const directUrl =
     process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || "";
-  const token =
+  const directToken =
     process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || "";
 
-  if (url && token) {
-    return { url: url.replace(/\/$/, ""), token };
+  if (directUrl && directToken) {
+    return { url: directUrl.replace(/\/$/, ""), token: directToken };
   }
+
+  // Fallback for custom-prefixed Vercel Upstash integrations
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!value) continue;
+    if (key.endsWith("_REDIS_REST_URL") || key.endsWith("_KV_REST_API_URL")) {
+      const tokenKey = key.replace(/_URL$/, "_TOKEN");
+      const tokenValue = process.env[tokenKey];
+      if (tokenValue) {
+        return { url: value.replace(/\/$/, ""), token: tokenValue };
+      }
+    }
+  }
+
   return null;
 }
 

@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { generatePlayerToken } from "@/lib/store";
 import { toPublicGame } from "@/lib/game-logic";
 import {
+  NO_STORE_HEADERS,
   PLAYER_COOKIE_NAME,
   extractTokenFromRequest,
   maintainMainGame,
@@ -39,13 +40,13 @@ export async function GET(req: Request) {
     ) {
       return NextResponse.json(
         { unchanged: true, version: game.version, serverTime: now },
-        { headers: { "Cache-Control": "no-store" } }
+        { headers: NO_STORE_HEADERS }
       );
     }
 
     return NextResponse.json(
       { game: toPublicGame(game, token, now) },
-      { headers: { "Cache-Control": "no-store" } }
+      { headers: NO_STORE_HEADERS }
     );
   } catch (err) {
     console.error("Failed to fetch main game:", err);
@@ -135,7 +136,7 @@ export async function POST(req: Request) {
         token: result.token,
         role: result.role,
       },
-      { headers: { "Cache-Control": "no-store" } }
+      { headers: NO_STORE_HEADERS }
     );
 
     if (result.token) {

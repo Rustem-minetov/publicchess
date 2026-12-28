@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { ChessBoard, type PremoveData } from "./ChessBoard";
 import { formatClock, oppositeColor } from "@/lib/game-logic";
-import { playSound } from "@/lib/sounds";
+import { playSound, unlockAndPreloadSounds } from "@/lib/sounds";
 import type { PieceColor, PublicGameState } from "@/lib/types";
 
 const TOKEN_KEY = "publicchess:main_token";
@@ -109,7 +109,20 @@ export function MainBoard() {
     syncedAtLocal: number;
   } | null>(null);
   const prevMovesCountRef = useRef<number | null>(null);
+  const lastSoundMoveCountRef = useRef<number>(0);
   const prevStatusRef = useRef<string | null>(null);
+  const [showNoRedisHint, setShowNoRedisHint] = useState(false);
+
+  // Unlock & preload Lichess audio files on first user gesture
+  useEffect(() => {
+    const unlock = () => unlockAndPreloadSounds();
+    window.addEventListener("pointerdown", unlock, { once: true, passive: true });
+    window.addEventListener("keydown", unlock, { once: true, passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
+    };
+  }, []);
 
   const applyServerGame = useCallback(
     (next: PublicGameState, force = false) => {
@@ -125,6 +138,17 @@ export function MainBoard() {
       versionRef.current = next.version;
       roleRef.current = next.you;
       statusRef.current = next.status;
+
+      if (
+        typeof window !== "undefined" &&
+        next.storageMode === "memory" &&
+        window.location.hostname !== "localhost" &&
+        window.location.hostname !== "127.0.0.1"
+      ) {
+        setShowNoRedisHint(true);
+      } else {
+        setShowNoRedisHint(false);
+      }
 
       clockSyncRef.current = {
         whiteTimeMs: next.whiteTimeMs,
@@ -147,7 +171,11 @@ export function MainBoard() {
         next.status !== "waiting"
       ) {
         playSound("end", true);
-      } else if (prevCount !== null && next.moves.length > prevCount) {
+      } else if (
+        prevCount !== null &&
+        next.moves.length > prevCount &&
+        next.moves.length > lastSoundMoveCountRef.current
+      ) {
         const last = next.moves[next.moves.length - 1];
         if (last.san.includes("#") || last.san.includes("+")) {
           playSound("check", true);
@@ -160,6 +188,11 @@ export function MainBoard() {
         }
       }
 
+      if (next.moves.length < lastSoundMoveCountRef.current) {
+        lastSoundMoveCountRef.current = next.moves.length;
+      } else if (next.moves.length > lastSoundMoveCountRef.current) {
+        lastSoundMoveCountRef.current = next.moves.length;
+      }
       prevMovesCountRef.current = next.moves.length;
       prevStatusRef.current = next.status;
       setGame(next);
@@ -176,9 +209,9 @@ export function MainBoard() {
     const getPollDelay = () => {
       if (errorBackoffMs > 0) return errorBackoffMs;
       const status = statusRef.current;
-      if (status === "waiting") return 2000;
+      if (status === "waiting") return 1800;
       if (status && status !== "playing") return 4000;
-      return roleRef.current === "w" || roleRef.current === "b" ? 1200 : 2000;
+      return roleRef.current === "w" || roleRef.current === "b" ? 1000 : 1800;
     };
 
     const scheduleNext = () => {
@@ -202,6 +235,7 @@ export function MainBoard() {
         if (versionRef.current !== null) {
           params.set("sinceVersion", String(versionRef.current));
         }
+        params.set("_t", String(Date.now()));
         const headers: Record<string, string> = {};
         if (tokenRef.current) {
           headers["x-player-token"] = tokenRef.current;
@@ -317,6 +351,16 @@ export function MainBoard() {
         const chess = new Chess(game.fen);
         const moved = chess.move({ from, to, promotion: promotion || "q" });
         if (moved) {
+          lastSoundMoveCountRef.current = game.moves.length + 1;
+          if (moved.san.includes("#") || moved.san.includes("+")) {
+            playSound("check", true);
+          } else if (moved.san.startsWith("O-O")) {
+            playSound("castle", true);
+          } else if (moved.captured) {
+            playSound("capture", true);
+          } else {
+            playSound("move", true);
+          }
           setGame({
             ...game,
             fen: chess.fen(),
@@ -341,9 +385,11 @@ export function MainBoard() {
         if (data.game) {
           applyServerGame(data.game as PublicGameState);
         } else if (!res.ok) {
+          lastSoundMoveCountRef.current = prevGame.moves.length;
           setGame(prevGame);
         }
       } catch {
+        lastSoundMoveCountRef.current = prevGame.moves.length;
         setGame(prevGame);
       } finally {
         movingRef.current = false;
@@ -571,7 +617,15 @@ export function MainBoard() {
         <h1 className="text-[13px] font-medium tracking-[0.04em] text-zinc-400 lowercase select-none">
           public chess
         </h1>
-        <span className="text-[11px] font-mono text-zinc-600 select-none">
+        <span className="text-[11px] font-mono text-zinc-600 select-none flex items-center gap-2">
+          {showNoRedisHint && (
+            <span
+              className="text-amber-400/90"
+              title="На Vercel не подключён Upstash Redis — без него ходы и места будут сбрасываться"
+            >
+              no redis
+            </span>
+          )}
           15+0
         </span>
       </div>

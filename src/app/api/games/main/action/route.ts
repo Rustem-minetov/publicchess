@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { toPublicGame } from "@/lib/game-logic";
 import {
+  NO_STORE_HEADERS,
   PLAYER_COOKIE_NAME,
   extractTokenFromRequest,
   leavePlayerSeat,
@@ -86,7 +87,7 @@ export async function POST(req: Request) {
     if (!result.ok) {
       return NextResponse.json(
         { error: result.error, game: toPublicGame(game, token, now) },
-        { status: result.status, headers: { "Cache-Control": "no-store" } }
+        { status: result.status, headers: NO_STORE_HEADERS }
       );
     }
 
@@ -94,7 +95,7 @@ export async function POST(req: Request) {
       {
         game: toPublicGame(game, action === "leave" ? null : token, now),
       },
-      { headers: { "Cache-Control": "no-store" } }
+      { headers: NO_STORE_HEADERS }
     );
 
     if (action === "leave") {

@@ -1,52 +1,3 @@
-let audioCtx: AudioContext | null = null;
-
-function getCtx(): AudioContext | null {
-  if (typeof window === "undefined") return null;
-  if (!audioCtx) {
-    const AudioContextClass =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext })
-        .webkitAudioContext;
-    if (AudioContextClass) {
-      audioCtx = new AudioContextClass();
-    }
-  }
-  if (audioCtx && audioCtx.state === "suspended") {
-    audioCtx.resume().catch(() => {});
-  }
-  return audioCtx;
-}
-
-function playTone(
-  freq: number,
-  duration: number,
-  type: OscillatorType = "sine",
-  volume = 0.08,
-  endFreq?: number
-) {
-  const ctx = getCtx();
-  if (!ctx) return;
-
-  const now = ctx.currentTime;
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-
-  osc.type = type;
-  osc.frequency.setValueAtTime(freq, now);
-  if (endFreq !== undefined) {
-    osc.frequency.exponentialRampToValueAtTime(endFreq, now + duration);
-  }
-
-  gain.gain.setValueAtTime(volume, now);
-  gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
-
-  osc.connect(gain);
-  gain.connect(ctx.destination);
-
-  osc.start(now);
-  osc.stop(now + duration);
-}
-
 export type SoundKind =
   | "move"
   | "capture"
@@ -56,40 +7,141 @@ export type SoundKind =
   | "end"
   | "notify";
 
+const SOUND_FILES = {
+  move: "/sounds/Move.mp3",
+  capture: "/sounds/Capture.mp3",
+  check: "/sounds/GenericNotify.mp3",
+  start: "/sounds/Confirmation.mp3",
+  end: "/sounds/GenericNotify.mp3",
+  notify: "/sounds/Error.mp3",
+} as const;
+
+type BufferKey = keyof typeof SOUND_FILES;
+
+let audioCtx: AudioContext | null = null;
+const bufferCache = new Map<BufferKey, AudioBuffer>();
+const loadingCache = new Map<BufferKey, Promise<AudioBuffer | null>>();
+let preloaded = false;
+
+function getCtx(): AudioContext | null {
+  if (typeof window === "undefined") return null;
+  if (!audioCtx) {
+    const AudioContextClass =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioContextClass) return null;
+    audioCtx = new AudioContextClass();
+  }
+  return audioCtx;
+}
+
+async function loadBuffer(key: BufferKey): Promise<AudioBuffer | null> {
+  const existing = bufferCache.get(key);
+  if (existing) return existing;
+
+  const inflight = loadingCache.get(key);
+  if (inflight) return inflight;
+
+  const ctx = getCtx();
+  if (!ctx) return null;
+
+  const promise = fetch(SOUND_FILES[key], { cache: "force-cache" })
+    .then((res) => (res.ok ? res.arrayBuffer() : null))
+    .then((arr) => (arr ? ctx.decodeAudioData(arr) : null))
+    .then((decoded) => {
+      if (decoded) bufferCache.set(key, decoded);
+      return decoded;
+    })
+    .catch(() => null)
+    .finally(() => {
+      loadingCache.delete(key);
+    });
+
+  loadingCache.set(key, promise);
+  return promise;
+}
+
+export function unlockAndPreloadSounds() {
+  if (typeof window === "undefined") return;
+  const ctx = getCtx();
+  if (ctx && ctx.state === "suspended") {
+    ctx.resume().catch(() => {});
+  }
+  if (!preloaded) {
+    preloaded = true;
+    (Object.keys(SOUND_FILES) as BufferKey[]).forEach((key) => {
+      void loadBuffer(key);
+    });
+  }
+}
+
+function playBuffer(key: BufferKey, volume = 0.85, delaySec = 0) {
+  const ctx = getCtx();
+  const buffer = bufferCache.get(key);
+
+  if (ctx && buffer) {
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    const source = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    source.buffer = buffer;
+    gain.gain.value = volume;
+    source.connect(gain);
+    gain.connect(ctx.destination);
+    source.start(ctx.currentTime + delaySec);
+    return;
+  }
+
+  // Fallback before AudioBuffer finishes decoding
+  if (typeof window === "undefined") return;
+  const trigger = () => {
+    try {
+      const audio = new Audio(SOUND_FILES[key]);
+      audio.volume = volume;
+      audio.play().catch(() => {});
+    } catch {
+      // ignore autoplay blocks
+    }
+  };
+  if (delaySec > 0) {
+    setTimeout(trigger, delaySec * 1000);
+  } else {
+    trigger();
+  }
+  void loadBuffer(key);
+}
+
 export function playSound(kind: SoundKind, enabled = true) {
-  if (!enabled) return;
+  if (!enabled || typeof window === "undefined") return;
   try {
     switch (kind) {
       case "move":
-        playTone(280, 0.065, "triangle", 0.09, 170);
+        playBuffer("move", 0.9);
         break;
       case "capture":
-        playTone(220, 0.09, "sawtooth", 0.07, 90);
-        setTimeout(() => playTone(160, 0.06, "triangle", 0.08, 80), 25);
+        playBuffer("capture", 0.95);
         break;
       case "castle":
-        playTone(260, 0.06, "triangle", 0.08, 180);
-        setTimeout(() => playTone(320, 0.06, "triangle", 0.08, 220), 80);
+        playBuffer("move", 0.85, 0);
+        playBuffer("move", 0.85, 0.095);
         break;
       case "check":
-        playTone(520, 0.12, "triangle", 0.09, 410);
-        setTimeout(() => playTone(660, 0.14, "sine", 0.07, 500), 60);
+        playBuffer("move", 0.8, 0);
+        playBuffer("check", 0.75, 0.04);
         break;
       case "start":
-        playTone(440, 0.12, "sine", 0.07);
-        setTimeout(() => playTone(554, 0.16, "sine", 0.07), 110);
+        playBuffer("start", 0.75);
         break;
       case "end":
-        playTone(523, 0.16, "sine", 0.08);
-        setTimeout(() => playTone(392, 0.18, "sine", 0.08), 140);
-        setTimeout(() => playTone(330, 0.28, "sine", 0.07), 290);
+        playBuffer("end", 0.85);
         break;
       case "notify":
-        playTone(620, 0.09, "sine", 0.05);
+        playBuffer("notify", 0.65);
         break;
     }
   } catch {
     // Ignore audio errors on restricted devices
   }
 }
-
