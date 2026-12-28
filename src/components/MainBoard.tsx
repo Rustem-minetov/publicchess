@@ -85,6 +85,13 @@ function joinMainRoom(existingToken: string | null): Promise<JoinResponse> {
   return inFlightJoin;
 }
 
+function formatDisconnectCountdown(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
 export function MainBoard() {
   const [game, setGame] = useState<PublicGameState | null>(null);
   const [premove, setPremove] = useState<PremoveData | null>(null);
@@ -93,6 +100,8 @@ export function MainBoard() {
     white: 15 * 60 * 1000,
     black: 15 * 60 * 1000,
   });
+  const [nextMatchSeconds, setNextMatchSeconds] = useState<number | null>(null);
+  const [disconnectSeconds, setDisconnectSeconds] = useState<number | null>(null);
 
   const tokenRef = useRef<string | null>(null);
   const versionRef = useRef<number | null>(null);
@@ -100,6 +109,9 @@ export function MainBoard() {
   const statusRef = useRef<string | null>(null);
   const movingRef = useRef(false);
   const premoveExecutingRef = useRef(false);
+  const nextMatchLocalRef = useRef<number | null>(null);
+  const disconnectForfeitLocalRef = useRef<number | null>(null);
+  const hasQueueRef = useRef(false);
   const clockSyncRef = useRef<{
     whiteTimeMs: number;
     blackTimeMs: number;
@@ -135,9 +147,44 @@ export function MainBoard() {
         return;
       }
 
+      const prevRole = roleRef.current;
       versionRef.current = next.version;
       roleRef.current = next.you;
       statusRef.current = next.status;
+      hasQueueRef.current = next.spectatorCount > 0;
+
+      if (next.nextMatchAt !== null) {
+        const remainingMs = Math.max(0, next.nextMatchAt - next.serverTime);
+        nextMatchLocalRef.current = performance.now() + remainingMs;
+        setNextMatchSeconds(Math.ceil(remainingMs / 1000));
+      } else {
+        nextMatchLocalRef.current = null;
+        setNextMatchSeconds(null);
+      }
+
+      if (next.status === "playing" && next.disconnectForfeitAt !== null) {
+        const remainingMs = Math.max(0, next.disconnectForfeitAt - next.serverTime);
+        disconnectForfeitLocalRef.current = performance.now() + remainingMs;
+        setDisconnectSeconds(Math.ceil(remainingMs / 1000));
+      } else {
+        disconnectForfeitLocalRef.current = null;
+        setDisconnectSeconds(null);
+      }
+
+      if (
+        prevRole !== null &&
+        prevRole !== next.you
+      ) {
+        setPremove(null);
+        setConfirmLeave(false);
+      } else if (
+        prevMovesCountRef.current !== null &&
+        prevMovesCountRef.current > 0 &&
+        next.moves.length === 0
+      ) {
+        setPremove(null);
+        setConfirmLeave(false);
+      }
 
       if (
         typeof window !== "undefined" &&
@@ -163,7 +210,13 @@ export function MainBoard() {
       const prevCount = prevMovesCountRef.current;
       const prevStatus = prevStatusRef.current;
 
-      if (prevStatus === "waiting" && next.status === "playing") {
+      if (
+        (prevStatus === "waiting" && next.status === "playing") ||
+        (prevStatus !== null &&
+          prevStatus !== "playing" &&
+          prevStatus !== "waiting" &&
+          next.status === "playing")
+      ) {
         playSound("start", true);
       } else if (
         prevStatus === "playing" &&
@@ -177,14 +230,14 @@ export function MainBoard() {
         next.moves.length > lastSoundMoveCountRef.current
       ) {
         const last = next.moves[next.moves.length - 1];
-        if (last.san.includes("#") || last.san.includes("+")) {
-          playSound("check", true);
-        } else if (last.san.startsWith("O-O")) {
-          playSound("castle", true);
-        } else if (last.captured) {
-          playSound("capture", true);
-        } else {
-          playSound("move", true);
+        if (!last.san.includes("#")) {
+          if (last.san.startsWith("O-O")) {
+            playSound("castle", true);
+          } else if (last.captured) {
+            playSound("capture", true);
+          } else {
+            playSound("move", true);
+          }
         }
       }
 
@@ -207,23 +260,27 @@ export function MainBoard() {
     let errorBackoffMs = 0;
 
     const getPollDelay = () => {
+      if (document.visibilityState === "hidden") {
+        const isSeated = roleRef.current === "w" || roleRef.current === "b";
+        return Math.max(isSeated ? 5000 : 20000, errorBackoffMs);
+      }
       if (errorBackoffMs > 0) return errorBackoffMs;
       const status = statusRef.current;
       if (status === "waiting") return 1800;
-      if (status && status !== "playing") return 4000;
+      if (status && status !== "playing") {
+        return hasQueueRef.current ? 1000 : 4000;
+      }
       return roleRef.current === "w" || roleRef.current === "b" ? 1000 : 1800;
     };
 
     const scheduleNext = () => {
       if (!active) return;
       if (timer) clearTimeout(timer);
-      if (document.visibilityState === "hidden") return;
       timer = setTimeout(poll, getPollDelay());
     };
 
     const poll = async () => {
       if (!active) return;
-      if (document.visibilityState === "hidden") return;
 
       if (movingRef.current) {
         scheduleNext();
@@ -269,9 +326,8 @@ export function MainBoard() {
         errorBackoffMs = 0;
         if (timer) clearTimeout(timer);
         poll();
-      } else if (timer) {
-        clearTimeout(timer);
-        timer = null;
+      } else {
+        scheduleNext();
       }
     };
 
@@ -290,9 +346,6 @@ export function MainBoard() {
         if (joinData.token) {
           persistToken(joinData.token);
           tokenRef.current = joinData.token;
-        } else if (joinData.role === "spectator") {
-          tokenRef.current = null;
-          persistToken(null);
         }
 
         if (joinData.game) {
@@ -314,16 +367,30 @@ export function MainBoard() {
     };
   }, [applyServerGame]);
 
-  // Smooth local clock ticker
+  // Smooth local clock ticker + next-match / disconnect countdowns
   useEffect(() => {
     const interval = setInterval(() => {
+      const nowPerf = performance.now();
+
+      const nextAt = nextMatchLocalRef.current;
+      if (nextAt !== null) {
+        const remaining = Math.max(0, Math.ceil((nextAt - nowPerf) / 1000));
+        setNextMatchSeconds((prev) => (prev === remaining ? prev : remaining));
+      }
+
+      const disconnectAt = disconnectForfeitLocalRef.current;
+      if (disconnectAt !== null) {
+        const remaining = Math.max(0, Math.ceil((disconnectAt - nowPerf) / 1000));
+        setDisconnectSeconds((prev) => (prev === remaining ? prev : remaining));
+      }
+
       const sync = clockSyncRef.current;
       if (!sync) return;
       if (sync.status !== "playing" || sync.movesCount === 0) {
         setClocks({ white: sync.whiteTimeMs, black: sync.blackTimeMs });
         return;
       }
-      const elapsed = Math.max(0, performance.now() - sync.syncedAtLocal);
+      const elapsed = Math.max(0, nowPerf - sync.syncedAtLocal);
       if (sync.turn === "w") {
         setClocks({
           white: Math.max(0, sync.whiteTimeMs - elapsed),
@@ -352,14 +419,14 @@ export function MainBoard() {
         const moved = chess.move({ from, to, promotion: promotion || "q" });
         if (moved) {
           lastSoundMoveCountRef.current = game.moves.length + 1;
-          if (moved.san.includes("#") || moved.san.includes("+")) {
-            playSound("check", true);
-          } else if (moved.san.startsWith("O-O")) {
-            playSound("castle", true);
-          } else if (moved.captured) {
-            playSound("capture", true);
-          } else {
-            playSound("move", true);
+          if (!moved.san.includes("#")) {
+            if (moved.san.startsWith("O-O")) {
+              playSound("castle", true);
+            } else if (moved.captured) {
+              playSound("capture", true);
+            } else {
+              playSound("move", true);
+            }
           }
           setGame({
             ...game,
@@ -509,7 +576,9 @@ export function MainBoard() {
           ? "белые"
           : "чёрные"
         : isBottom && game?.you === "spectator"
-          ? "наблюдатель"
+          ? game.queuePosition
+            ? `наблюдатель · в очереди ${game.queuePosition}`
+            : "наблюдатель"
           : !isBottom && game?.status === "waiting"
             ? "ожидание"
             : isWhiteSide
@@ -543,6 +612,18 @@ export function MainBoard() {
               {roleLabel}
             </span>
           </span>
+
+          {game?.status === "playing" &&
+            game.disconnectedSide === side &&
+            disconnectSeconds !== null && (
+              <span
+                className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-[#D9827A]"
+                title="Ожидание переподключения"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-[#C44D45] animate-pulse" />
+                нет связи · {formatDisconnectCountdown(disconnectSeconds)}
+              </span>
+            )}
 
           {isBottom && premove && (
             <button
@@ -595,12 +676,28 @@ export function MainBoard() {
 
   const getGameOverLabel = () => {
     if (!game) return "";
+    const winnerLabel = game.winner === "w" ? "белые" : "чёрные";
+    const loserCap = game.winner === "w" ? "Чёрные" : "Белые";
     switch (game.status) {
       case "checkmate":
-        return `Мат — ${game.winner === "w" ? "белые" : "чёрные"} победили`;
+        return `Мат — ${winnerLabel} победили`;
       case "timeout":
-        return `Время вышло — ${game.winner === "w" ? "белые" : "чёрные"} победили`;
+        return `Время вышло — ${winnerLabel} победили`;
       case "resigned":
+        if (game.endReason === "left") {
+          return playerColor && game.winner === playerColor
+            ? "Противник ливнул — победа"
+            : `${loserCap} ливнули — ${winnerLabel} победили`;
+        }
+        if (game.endReason === "disconnect") {
+          if (playerColor && game.winner === playerColor) {
+            return "Противник отключился — победа";
+          }
+          if (playerColor && game.winner !== playerColor) {
+            return "Связь потеряна — поражение";
+          }
+          return `${loserCap} отключились — ${winnerLabel} победили`;
+        }
         return `${game.winner === "w" ? "Белые" : "Чёрные"} победили`;
       case "stalemate":
         return "Пат";
@@ -617,7 +714,7 @@ export function MainBoard() {
         <h1 className="text-[13px] font-medium tracking-[0.04em] text-zinc-400 lowercase select-none">
           public chess
         </h1>
-        <span className="text-[11px] font-mono text-zinc-600 select-none flex items-center gap-2">
+        <span className="text-[11px] font-mono text-zinc-600 select-none flex items-center gap-2.5">
           {showNoRedisHint && (
             <span
               className="text-amber-400/90"
@@ -626,7 +723,31 @@ export function MainBoard() {
               no redis
             </span>
           )}
-          15+0
+          <span
+            className="inline-flex items-center gap-1 text-zinc-500 tabular-nums"
+            title="Наблюдатели"
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="text-zinc-600"
+              aria-hidden="true"
+            >
+              <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+            {game?.spectatorCount ?? 0}
+          </span>
+          <span className="text-zinc-700" aria-hidden="true">
+            ·
+          </span>
+          <span>15+0</span>
         </span>
       </div>
 
@@ -654,15 +775,24 @@ export function MainBoard() {
               <p className="text-sm font-medium tracking-wide text-[#ECEAE4]">
                 {getGameOverLabel()}
               </p>
+              {game.nextMatchAt !== null && (
+                <p className="text-[11px] font-mono tabular-nums text-zinc-500">
+                  {nextMatchSeconds !== null && nextMatchSeconds > 0
+                    ? `следующая пара через ${nextMatchSeconds}с`
+                    : "следующая пара..."}
+                </p>
+              )}
               {playerColor && tokenRef.current && (
                 <div className="flex items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleReset}
-                    className="px-4 py-2 rounded-md bg-[#ECEAE4] hover:bg-white text-[#111110] font-medium text-xs tracking-wide transition cursor-pointer"
-                  >
-                    новая партия
-                  </button>
+                  {game.nextMatchAt === null && (
+                    <button
+                      type="button"
+                      onClick={handleReset}
+                      className="px-4 py-2 rounded-md bg-[#ECEAE4] hover:bg-white text-[#111110] font-medium text-xs tracking-wide transition cursor-pointer"
+                    >
+                      новая партия
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleLeave}

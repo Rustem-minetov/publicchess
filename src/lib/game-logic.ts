@@ -1,8 +1,18 @@
 import { Chess } from "chess.js";
-import type { GameState, PieceColor, PublicGameState } from "./types";
+import type { GameState, GameStatus, PieceColor, PublicGameState } from "./types";
 import { getStorageMode } from "./store";
 
 export const STARTING_FEN = new Chess().fen();
+export const NEXT_MATCH_DELAY_MS = 5 * 1000;
+/** Show connection warning after 15s without a heartbeat during an active game. */
+export const DISCONNECT_DETECT_MS = 15 * 1000;
+/** Grace period after warning before auto-forfeit (3 minutes countdown). */
+export const DISCONNECT_GRACE_MS = 3 * 60 * 1000;
+export const DISCONNECT_TOTAL_MS = DISCONNECT_DETECT_MS + DISCONNECT_GRACE_MS;
+
+export function isFinishedStatus(status: GameStatus): boolean {
+  return status !== "waiting" && status !== "playing";
+}
 
 export function oppositeColor(color: PieceColor): PieceColor {
   return color === "w" ? "b" : "w";
@@ -31,6 +41,7 @@ export function applyClockTick(game: GameState, now: number): boolean {
       game.winner = "b";
       game.drawOffer = null;
       game.lastClockUpdateAt = now;
+      game.finishedAt = now;
       return true;
     }
     return false;
@@ -42,6 +53,7 @@ export function applyClockTick(game: GameState, now: number): boolean {
       game.winner = "w";
       game.drawOffer = null;
       game.lastClockUpdateAt = now;
+      game.finishedAt = now;
       return true;
     }
     return false;
@@ -75,10 +87,13 @@ export function getViewerRole(
   game: GameState,
   token?: string | null
 ): PieceColor | "spectator" | null {
-  if (!token) return game.white && game.black ? "spectator" : null;
-  if (game.white?.token === token) return "w";
-  if (game.black?.token === token) return "b";
+  if (token) {
+    if (game.white?.token === token) return "w";
+    if (game.black?.token === token) return "b";
+    if (game.queue?.some((p) => p.token === token)) return "spectator";
+  }
   if (game.white && game.black) return "spectator";
+  if (isFinishedStatus(game.status)) return "spectator";
   return null;
 }
 
@@ -88,6 +103,16 @@ export function toPublicGame(
   now = Date.now()
 ): PublicGameState {
   const clocks = getLiveClocks(game, now);
+  const queue = Array.isArray(game.queue) ? game.queue : [];
+  const queueIndex = viewerToken
+    ? queue.findIndex((p) => p.token === viewerToken)
+    : -1;
+  const nextMatchAt =
+    isFinishedStatus(game.status) &&
+    typeof game.finishedAt === "number" &&
+    queue.length > 0
+      ? game.finishedAt + NEXT_MATCH_DELAY_MS
+      : null;
 
   return {
     id: game.id,
@@ -102,6 +127,7 @@ export function toPublicGame(
     turn: game.turn,
     status: game.status,
     winner: game.winner,
+    endReason: game.endReason ?? null,
     whiteTimeMs: clocks.whiteTimeMs,
     blackTimeMs: clocks.blackTimeMs,
     lastClockUpdateAt: game.lastClockUpdateAt,
@@ -112,6 +138,13 @@ export function toPublicGame(
     drawOffer: game.drawOffer,
     rematchGameId: game.rematchGameId,
     you: getViewerRole(game, viewerToken),
+    spectatorCount: queue.length,
+    queuePosition: queueIndex >= 0 ? queueIndex + 1 : null,
+    nextMatchAt,
+    disconnectedSide:
+      game.status === "playing" ? (game.disconnectedSide ?? null) : null,
+    disconnectForfeitAt:
+      game.status === "playing" ? (game.disconnectForfeitAt ?? null) : null,
     serverTime: now,
     storageMode: getStorageMode(),
   };

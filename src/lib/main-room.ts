@@ -1,4 +1,12 @@
-import { STARTING_FEN, applyClockTick } from "./game-logic";
+import {
+  DISCONNECT_DETECT_MS,
+  DISCONNECT_TOTAL_MS,
+  NEXT_MATCH_DELAY_MS,
+  STARTING_FEN,
+  applyClockTick,
+  isFinishedStatus,
+  oppositeColor,
+} from "./game-logic";
 import { mutateGame, type MutateResult } from "./store";
 import type { GameState, PieceColor, PlayerSlot } from "./types";
 
@@ -13,8 +21,12 @@ export const NO_STORE_HEADERS = {
   Pragma: "no-cache",
 } as const;
 
-/** Throttle Redis heartbeat writes to at most once every 30s per player. */
-export const HEARTBEAT_WRITE_INTERVAL_MS = 30 * 1000;
+/** Throttle Redis heartbeat writes to at most once every 5s for seated players. */
+export const PLAYER_HEARTBEAT_WRITE_INTERVAL_MS = 5 * 1000;
+/** Throttle Redis heartbeat writes to at most once every 15s for queued spectators. */
+export const HEARTBEAT_WRITE_INTERVAL_MS = 15 * 1000;
+/** Drop inactive spectators from the queue after 45s without a heartbeat. */
+export const SPECTATOR_TTL_MS = 45 * 1000;
 
 export function createMainGame(now = Date.now()): GameState {
   return {
@@ -30,11 +42,16 @@ export function createMainGame(now = Date.now()): GameState {
     turn: "w",
     status: "waiting",
     winner: null,
+    endReason: null,
     whiteTimeMs: MAIN_BASE_TIME_MS,
     blackTimeMs: MAIN_BASE_TIME_MS,
     lastClockUpdateAt: null,
     white: null,
     black: null,
+    queue: [],
+    finishedAt: null,
+    disconnectedSide: null,
+    disconnectForfeitAt: null,
     drawOffer: null,
     rematchGameId: null,
     creatorToken: MAIN_GAME_ID,
@@ -46,12 +63,21 @@ function getSlotLastSeen(slot: PlayerSlot | null): number {
   return slot.lastSeenAt || slot.joinedAt || 0;
 }
 
+export function ensureQueue(game: GameState): PlayerSlot[] {
+  if (!Array.isArray(game.queue)) {
+    game.queue = [];
+  }
+  return game.queue;
+}
+
 export function resetBoardState(game: GameState, swapColors: boolean) {
   if (swapColors) {
     const oldWhite = game.white;
     game.white = game.black;
     game.black = oldWhite;
   }
+  if (game.white) game.white.name = "белые";
+  if (game.black) game.black.name = "чёрные";
   game.fen = STARTING_FEN;
   game.pgn = "";
   game.moves = [];
@@ -59,33 +85,209 @@ export function resetBoardState(game: GameState, swapColors: boolean) {
   game.turn = "w";
   game.status = game.white && game.black ? "playing" : "waiting";
   game.winner = null;
+  game.endReason = null;
   game.whiteTimeMs = game.baseTimeMs;
   game.blackTimeMs = game.baseTimeMs;
   game.lastClockUpdateAt = null;
+  game.finishedAt = null;
+  game.disconnectedSide = null;
+  game.disconnectForfeitAt = null;
   game.drawOffer = null;
   game.rematchGameId = null;
 }
 
+function pruneStaleQueue(game: GameState, now: number): boolean {
+  const queue = ensureQueue(game);
+  const before = queue.length;
+  const seenTokens = new Set<string>();
+  if (game.white) seenTokens.add(game.white.token);
+  if (game.black) seenTokens.add(game.black.token);
+
+  game.queue = queue.filter((slot) => {
+    if (!slot || !slot.token) return false;
+    if (seenTokens.has(slot.token)) return false;
+    if (now - getSlotLastSeen(slot) > SPECTATOR_TTL_MS) return false;
+    seenTokens.add(slot.token);
+    return true;
+  });
+
+  return game.queue.length !== before;
+}
+
 /**
- * Only checks clock timeouts. Seated players stay in the match across refreshes
- * and temporary disconnects until they explicitly leave or the game ends.
+ * Rotates the next two queued players onto the board once the finished match
+ * cooldown expires. The pair that just finished moves to the back of the queue.
+ */
+function advanceToNextMatch(game: GameState, now: number): boolean {
+  const queue = ensureQueue(game);
+  if (!isFinishedStatus(game.status)) return false;
+  if (typeof game.finishedAt !== "number") return false;
+  if (queue.length === 0) return false;
+  if (now < game.finishedAt + NEXT_MATCH_DELAY_MS) return false;
+
+  const oldWhite = game.white;
+  const oldBlack = game.black;
+  const nextQueue = [...queue];
+
+  // Don't re-queue a player who just forfeited due to disconnect
+  const whiteDisconnectedOut =
+    game.endReason === "disconnect" && game.winner === "b";
+  const blackDisconnectedOut =
+    game.endReason === "disconnect" && game.winner === "w";
+
+  if (oldWhite && !whiteDisconnectedOut) {
+    oldWhite.lastSeenAt = now;
+    nextQueue.push(oldWhite);
+  }
+  if (oldBlack && !blackDisconnectedOut) {
+    oldBlack.lastSeenAt = now;
+    nextQueue.push(oldBlack);
+  }
+
+  if (nextQueue.length >= 2) {
+    const newWhite = nextQueue.shift()!;
+    const newBlack = nextQueue.shift()!;
+    newWhite.name = "белые";
+    newWhite.lastSeenAt = now;
+    newBlack.name = "чёрные";
+    newBlack.lastSeenAt = now;
+    game.white = newWhite;
+    game.black = newBlack;
+    game.queue = nextQueue;
+    resetBoardState(game, false);
+    return true;
+  }
+
+  const sole = nextQueue.shift() ?? null;
+  if (sole) {
+    sole.name = "белые";
+    sole.lastSeenAt = now;
+  }
+  game.white = sole;
+  game.black = null;
+  game.queue = [];
+  resetBoardState(game, false);
+  return true;
+}
+
+function checkDisconnectTimeout(game: GameState, now: number): boolean {
+  if (game.status !== "playing" || !game.white || !game.black) {
+    if (game.disconnectedSide || game.disconnectForfeitAt) {
+      game.disconnectedSide = null;
+      game.disconnectForfeitAt = null;
+      return true;
+    }
+    return false;
+  }
+
+  const whiteLastSeen = getSlotLastSeen(game.white);
+  const blackLastSeen = getSlotLastSeen(game.black);
+  const whiteSilentMs = Math.max(0, now - whiteLastSeen);
+  const blackSilentMs = Math.max(0, now - blackLastSeen);
+
+  const whiteForfeitAt = whiteLastSeen + DISCONNECT_TOTAL_MS;
+  const blackForfeitAt = blackLastSeen + DISCONNECT_TOTAL_MS;
+
+  // Auto-forfeit the player who has been disconnected past the grace window
+  if (whiteSilentMs >= DISCONNECT_TOTAL_MS || blackSilentMs >= DISCONNECT_TOTAL_MS) {
+    const loser: PieceColor =
+      whiteForfeitAt <= blackForfeitAt ? "w" : "b";
+    game.status = "resigned";
+    game.winner = oppositeColor(loser);
+    game.endReason = "disconnect";
+    game.drawOffer = null;
+    game.lastClockUpdateAt = now;
+    game.finishedAt = now;
+    game.disconnectedSide = null;
+    game.disconnectForfeitAt = null;
+    return true;
+  }
+
+  // Show live connection warning & countdown when a player goes quiet
+  const whiteWarn = whiteSilentMs >= DISCONNECT_DETECT_MS;
+  const blackWarn = blackSilentMs >= DISCONNECT_DETECT_MS;
+
+  if (whiteWarn || blackWarn) {
+    const side: PieceColor =
+      whiteWarn && blackWarn
+        ? whiteLastSeen <= blackLastSeen
+          ? "w"
+          : "b"
+        : whiteWarn
+          ? "w"
+          : "b";
+    const forfeitAt = side === "w" ? whiteForfeitAt : blackForfeitAt;
+    if (
+      game.disconnectedSide !== side ||
+      game.disconnectForfeitAt !== forfeitAt
+    ) {
+      game.disconnectedSide = side;
+      game.disconnectForfeitAt = forfeitAt;
+      return true;
+    }
+    return false;
+  }
+
+  if (game.disconnectedSide || game.disconnectForfeitAt) {
+    game.disconnectedSide = null;
+    game.disconnectForfeitAt = null;
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Checks clock timeouts, disconnect grace timers, prunes inactive queued spectators,
+ * and automatically starts the next match when the previous pair finishes.
  */
 export function maintainMainGame(game: GameState, now: number): boolean {
-  return applyClockTick(game, now);
+  ensureQueue(game);
+  let changed = false;
+
+  if (applyClockTick(game, now)) {
+    game.disconnectedSide = null;
+    game.disconnectForfeitAt = null;
+    changed = true;
+  }
+
+  if (checkDisconnectTimeout(game, now)) {
+    changed = true;
+  }
+
+  if (isFinishedStatus(game.status) && typeof game.finishedAt !== "number") {
+    game.finishedAt = game.lastClockUpdateAt || now;
+    changed = true;
+  }
+
+  if (pruneStaleQueue(game, now)) {
+    changed = true;
+  }
+
+  if (advanceToNextMatch(game, now)) {
+    changed = true;
+  }
+
+  return changed;
 }
 
 /**
  * Removes a player who explicitly chose to leave.
  * - If a game is in progress (moves made), they forfeit so the opponent wins.
- * - Otherwise their seat is simply freed for the next visitor.
+ * - Otherwise their seat is freed (and immediately filled from the queue if waiting).
  */
 export function leavePlayerSeat(game: GameState, color: PieceColor, now: number) {
+  const queue = ensureQueue(game);
   const isPlayingWithMoves = game.status === "playing" && game.moves.length > 0;
 
   if (isPlayingWithMoves) {
     game.status = "resigned";
     game.winner = color === "w" ? "b" : "w";
+    game.endReason = "left";
     game.lastClockUpdateAt = now;
+    game.finishedAt = now;
+    game.disconnectedSide = null;
+    game.disconnectForfeitAt = null;
   }
 
   if (color === "w") {
@@ -95,18 +297,23 @@ export function leavePlayerSeat(game: GameState, color: PieceColor, now: number)
   }
 
   if (!isPlayingWithMoves) {
-    // If game hasn't started yet or already ended, clean board when leaving
     if (game.status === "playing" || game.status === "waiting") {
-      game.status = "waiting";
-      game.fen = STARTING_FEN;
-      game.pgn = "";
-      game.moves = [];
-      game.lastMove = null;
-      game.turn = "w";
-      game.whiteTimeMs = game.baseTimeMs;
-      game.blackTimeMs = game.baseTimeMs;
-      game.lastClockUpdateAt = null;
-    } else if (!game.white && !game.black) {
+      // Fill the open seat immediately if someone is waiting in queue
+      if (queue.length > 0) {
+        const nextPlayer = queue.shift()!;
+        nextPlayer.lastSeenAt = now;
+        if (color === "w") {
+          nextPlayer.name = "белые";
+          game.white = nextPlayer;
+        } else {
+          nextPlayer.name = "чёрные";
+          game.black = nextPlayer;
+        }
+      }
+      if (game.white) game.white.lastSeenAt = now;
+      if (game.black) game.black.lastSeenAt = now;
+      resetBoardState(game, false);
+    } else if (!game.white && !game.black && queue.length === 0) {
       resetBoardState(game, false);
     }
   }
@@ -139,27 +346,51 @@ export function extractTokenFromRequest(
 }
 
 /**
- * Touches a seated player's heartbeat timestamp if it's older than the throttle interval.
+ * Touches a seated player's or queued spectator's heartbeat timestamp.
+ * Immediately clears any active disconnect warning when the player returns.
  */
 export function touchPlayerHeartbeat(
   game: GameState,
   token: string | null | undefined,
   now: number
-): boolean {
-  if (!token) return false;
-  const slot =
-    game.white?.token === token
-      ? game.white
-      : game.black?.token === token
-        ? game.black
-        : null;
-  if (!slot) return false;
+): { changed: boolean; bumpVersion: boolean } {
+  if (!token) return { changed: false, bumpVersion: false };
 
-  if (now - getSlotLastSeen(slot) >= HEARTBEAT_WRITE_INTERVAL_MS) {
-    slot.lastSeenAt = now;
-    return true;
+  const seatedColor: PieceColor | null =
+    game.white?.token === token
+      ? "w"
+      : game.black?.token === token
+        ? "b"
+        : null;
+
+  if (seatedColor) {
+    const slot = seatedColor === "w" ? game.white! : game.black!;
+    const wasDisconnected =
+      game.status === "playing" && game.disconnectedSide === seatedColor;
+
+    if (wasDisconnected) {
+      slot.lastSeenAt = now;
+      game.disconnectedSide = null;
+      game.disconnectForfeitAt = null;
+      return { changed: true, bumpVersion: true };
+    }
+
+    if (now - getSlotLastSeen(slot) >= PLAYER_HEARTBEAT_WRITE_INTERVAL_MS) {
+      slot.lastSeenAt = now;
+      return { changed: true, bumpVersion: false };
+    }
+    return { changed: false, bumpVersion: false };
   }
-  return false;
+
+  const queue = ensureQueue(game);
+  const queuedSlot = queue.find((p) => p.token === token) ?? null;
+  if (!queuedSlot) return { changed: false, bumpVersion: false };
+
+  if (now - getSlotLastSeen(queuedSlot) >= HEARTBEAT_WRITE_INTERVAL_MS) {
+    queuedSlot.lastSeenAt = now;
+    return { changed: true, bumpVersion: false };
+  }
+  return { changed: false, bumpVersion: false };
 }
 
 export async function mutateMainGame<T>(

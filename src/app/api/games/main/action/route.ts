@@ -3,6 +3,7 @@ import { toPublicGame } from "@/lib/game-logic";
 import {
   NO_STORE_HEADERS,
   PLAYER_COOKIE_NAME,
+  ensureQueue,
   extractTokenFromRequest,
   leavePlayerSeat,
   maintainMainGame,
@@ -63,7 +64,7 @@ export async function POST(req: Request) {
       if (playerColor === "w" && g.white) g.white.lastSeenAt = ts;
       if (playerColor === "b" && g.black) g.black.lastSeenAt = ts;
 
-      // Only allow resetting once the current game has finished
+      // Only allow resetting once the current game has finished and no one is queued
       if (g.status === "waiting" || g.status === "playing") {
         return {
           changed: maintained,
@@ -72,6 +73,18 @@ export async function POST(req: Request) {
             ok: false,
             status: 409,
             error: "Партия ещё не окончена",
+          },
+        };
+      }
+
+      if (ensureQueue(g).length > 0) {
+        return {
+          changed: maintained,
+          bumpVersion: maintained,
+          result: {
+            ok: false,
+            status: 409,
+            error: "Следующая пара скоро начнёт партию",
           },
         };
       }

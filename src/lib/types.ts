@@ -26,6 +26,8 @@ export interface PlayerSlot {
   lastSeenAt: number;
 }
 
+export type GameEndReason = "left" | "disconnect" | "resigned";
+
 export interface GameState {
   id: string;
   version: number;
@@ -39,11 +41,16 @@ export interface GameState {
   turn: PieceColor;
   status: GameStatus;
   winner: PieceColor | null;
+  endReason?: GameEndReason | null;
   whiteTimeMs: number;
   blackTimeMs: number;
   lastClockUpdateAt: number | null;
   white: PlayerSlot | null;
   black: PlayerSlot | null;
+  queue?: PlayerSlot[];
+  finishedAt?: number | null;
+  disconnectedSide?: PieceColor | null;
+  disconnectForfeitAt?: number | null;
   drawOffer: PieceColor | null;
   rematchGameId: string | null;
   creatorToken: string;
@@ -62,6 +69,7 @@ export interface PublicGameState {
   turn: PieceColor;
   status: GameStatus;
   winner: PieceColor | null;
+  endReason: GameEndReason | null;
   whiteTimeMs: number;
   blackTimeMs: number;
   lastClockUpdateAt: number | null;
@@ -72,6 +80,11 @@ export interface PublicGameState {
   drawOffer: PieceColor | null;
   rematchGameId: string | null;
   you: PieceColor | "spectator" | null;
+  spectatorCount: number;
+  queuePosition: number | null;
+  nextMatchAt: number | null;
+  disconnectedSide: PieceColor | null;
+  disconnectForfeitAt: number | null;
   serverTime: number;
   storageMode: "redis" | "memory";
 }

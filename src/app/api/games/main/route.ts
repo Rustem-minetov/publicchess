@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
 import { generatePlayerToken } from "@/lib/store";
-import { toPublicGame } from "@/lib/game-logic";
+import { isFinishedStatus, toPublicGame } from "@/lib/game-logic";
 import {
   NO_STORE_HEADERS,
   PLAYER_COOKIE_NAME,
+  ensureQueue,
   extractTokenFromRequest,
   maintainMainGame,
   mutateMainGame,
@@ -24,11 +25,12 @@ export async function GET(req: Request) {
       stateChanged: boolean;
     }>((g, ts) => {
       const stateChanged = maintainMainGame(g, ts);
-      const heartbeatChanged = touchPlayerHeartbeat(g, token, ts);
+      const heartbeat = touchPlayerHeartbeat(g, token, ts);
+      const bumped = stateChanged || heartbeat.bumpVersion;
       return {
-        changed: stateChanged || heartbeatChanged,
-        bumpVersion: stateChanged,
-        result: { stateChanged },
+        changed: stateChanged || heartbeat.changed,
+        bumpVersion: bumped,
+        result: { stateChanged: bumped },
       };
     });
 
@@ -66,67 +68,110 @@ export async function POST(req: Request) {
       token: string | null;
     }>((g, ts) => {
       const stateChanged = maintainMainGame(g, ts);
+      const queue = ensureQueue(g);
 
       // Existing player always keeps their seat on refresh
       if (incomingToken && g.white?.token === incomingToken) {
+        const wasDisconnected =
+          g.status === "playing" && g.disconnectedSide === "w";
         g.white.lastSeenAt = ts;
+        if (wasDisconnected) {
+          g.disconnectedSide = null;
+          g.disconnectForfeitAt = null;
+        }
         return {
           changed: true,
-          bumpVersion: stateChanged,
+          bumpVersion: stateChanged || wasDisconnected,
           result: { role: "w", token: incomingToken },
         };
       }
       if (incomingToken && g.black?.token === incomingToken) {
+        const wasDisconnected =
+          g.status === "playing" && g.disconnectedSide === "b";
         g.black.lastSeenAt = ts;
+        if (wasDisconnected) {
+          g.disconnectedSide = null;
+          g.disconnectForfeitAt = null;
+        }
         return {
           changed: true,
-          bumpVersion: stateChanged,
+          bumpVersion: stateChanged || wasDisconnected,
           result: { role: "b", token: incomingToken },
         };
       }
 
-      // First two players take White and Black; never replace an occupied seat
-      if (!g.white) {
-        const newToken = generatePlayerToken();
-        g.white = {
-          token: newToken,
-          name: "белые",
-          joinedAt: ts,
-          lastSeenAt: ts,
-        };
-        if (g.black && g.status === "waiting") {
-          g.status = "playing";
+      // Existing queued spectator keeps their place in line on refresh
+      if (incomingToken) {
+        const queued = queue.find((p) => p.token === incomingToken);
+        if (queued) {
+          queued.lastSeenAt = ts;
+          return {
+            changed: true,
+            bumpVersion: stateChanged,
+            result: { role: "spectator", token: incomingToken },
+          };
         }
-        return {
-          changed: true,
-          bumpVersion: true,
-          result: { role: "w", token: newToken },
-        };
       }
 
-      if (!g.black) {
-        const newToken = generatePlayerToken();
-        g.black = {
-          token: newToken,
-          name: "чёрные",
-          joinedAt: ts,
-          lastSeenAt: ts,
-        };
-        if (g.white && g.status === "waiting") {
-          g.status = "playing";
+      // First two players take White and Black when game is not finished
+      if (!isFinishedStatus(g.status)) {
+        if (!g.white) {
+          const newToken = generatePlayerToken();
+          g.white = {
+            token: newToken,
+            name: "белые",
+            joinedAt: ts,
+            lastSeenAt: ts,
+          };
+          if (g.black && g.status === "waiting") {
+            g.black.lastSeenAt = ts;
+            g.status = "playing";
+          }
+          return {
+            changed: true,
+            bumpVersion: true,
+            result: { role: "w", token: newToken },
+          };
         }
-        return {
-          changed: true,
-          bumpVersion: true,
-          result: { role: "b", token: newToken },
-        };
+
+        if (!g.black) {
+          const newToken = generatePlayerToken();
+          g.black = {
+            token: newToken,
+            name: "чёрные",
+            joinedAt: ts,
+            lastSeenAt: ts,
+          };
+          if (g.white && g.status === "waiting") {
+            g.white.lastSeenAt = ts;
+            g.status = "playing";
+          }
+          return {
+            changed: true,
+            bumpVersion: true,
+            result: { role: "b", token: newToken },
+          };
+        }
       }
 
-      // Everyone else is a spectator
+      // Everyone else joins the waiting queue as a spectator
+      const wasEmpty = queue.length === 0;
+      const spectatorToken = generatePlayerToken();
+      queue.push({
+        token: spectatorToken,
+        name: "наблюдатель",
+        joinedAt: ts,
+        lastSeenAt: ts,
+      });
+
+      if (isFinishedStatus(g.status) && wasEmpty) {
+        g.finishedAt = ts;
+      }
+
       return {
-        changed: stateChanged,
-        bumpVersion: stateChanged,
-        result: { role: "spectator", token: null },
+        changed: true,
+        bumpVersion: true,
+        result: { role: "spectator", token: spectatorToken },
       };
     });
 

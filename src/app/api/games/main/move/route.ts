@@ -66,6 +66,11 @@ export async function POST(req: Request) {
         g.black.lastSeenAt = ts;
       }
 
+      if (playerColor && g.disconnectedSide === playerColor) {
+        g.disconnectedSide = null;
+        g.disconnectForfeitAt = null;
+      }
+
       if (!playerColor) {
         return {
           changed: maintained,
@@ -149,12 +154,21 @@ export async function POST(req: Request) {
       if (chess.isCheckmate()) {
         g.status = "checkmate";
         g.winner = playerColor;
+        g.finishedAt = ts;
+        g.disconnectedSide = null;
+        g.disconnectForfeitAt = null;
       } else if (chess.isStalemate()) {
         g.status = "stalemate";
         g.winner = null;
+        g.finishedAt = ts;
+        g.disconnectedSide = null;
+        g.disconnectForfeitAt = null;
       } else if (chess.isDraw()) {
         g.status = "draw";
         g.winner = null;
+        g.finishedAt = ts;
+        g.disconnectedSide = null;
+        g.disconnectForfeitAt = null;
       }
 
       return {

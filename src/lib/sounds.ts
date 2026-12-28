@@ -10,9 +10,7 @@ export type SoundKind =
 const SOUND_FILES = {
   move: "/sounds/Move.mp3",
   capture: "/sounds/Capture.mp3",
-  check: "/sounds/GenericNotify.mp3",
   start: "/sounds/Confirmation.mp3",
-  end: "/sounds/GenericNotify.mp3",
   notify: "/sounds/Error.mp3",
 } as const;
 
@@ -128,14 +126,11 @@ export function playSound(kind: SoundKind, enabled = true) {
         playBuffer("move", 0.85, 0.095);
         break;
       case "check":
-        playBuffer("move", 0.8, 0);
-        playBuffer("check", 0.75, 0.04);
         break;
       case "start":
         playBuffer("start", 0.75);
         break;
       case "end":
-        playBuffer("end", 0.85);
         break;
       case "notify":
         playBuffer("notify", 0.65);
