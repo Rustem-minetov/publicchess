@@ -570,20 +570,17 @@ export function MainBoard() {
     const isLow = ms < 60000 && game?.status === "playing";
     const isWhiteSide = side === "w";
 
-    const roleLabel =
-      isBottom && playerColor
-        ? playerColor === "w"
-          ? "белые"
-          : "чёрные"
-        : isBottom && game?.you === "spectator"
-          ? game.queuePosition
-            ? `наблюдатель · в очереди ${game.queuePosition}`
-            : "наблюдатель"
-          : !isBottom && game?.status === "waiting"
-            ? "ожидание"
-            : isWhiteSide
-              ? "белые"
-              : "чёрные";
+    const isMe = isBottom && playerColor === side;
+    const isEmptyWaiting =
+      !isBottom &&
+      game?.status === "waiting" &&
+      (side === "w" ? !game.hasWhite : !game.hasBlack);
+
+    const roleLabel = isEmptyWaiting
+      ? "ожидание"
+      : isWhiteSide
+        ? "белые"
+        : "чёрные";
 
     // Distinct styling so White's clock and Black's clock are never confused
     const clockStyle =
@@ -611,6 +608,9 @@ export function MainBoard() {
             <span className={isActive ? "text-zinc-200" : "text-zinc-500"}>
               {roleLabel}
             </span>
+            {isMe && (
+              <span className="text-[11px] text-zinc-600">· вы</span>
+            )}
           </span>
 
           {game?.status === "playing" &&
@@ -710,10 +710,27 @@ export function MainBoard() {
 
   return (
     <main className="min-h-screen w-full bg-[#111110] flex flex-col items-center justify-center p-3 sm:p-6 overflow-hidden">
-      <div className="w-full max-w-[min(90vw,74vh,640px)] mb-3 flex items-center justify-between px-0.5">
-        <h1 className="text-[13px] font-medium tracking-[0.04em] text-zinc-400 lowercase select-none">
-          public chess
-        </h1>
+      <div className="w-full max-w-[min(90vw,74vh,640px)] mb-3 flex items-center justify-between px-0.5 gap-2">
+        <div className="flex items-center gap-2 min-w-0 select-none">
+          <h1 className="text-[13px] font-medium tracking-[0.04em] text-zinc-400 lowercase shrink-0">
+            public chess
+          </h1>
+          {game && (
+            <span
+              className={`text-[10px] font-mono tracking-wide lowercase px-1.5 py-0.5 rounded-[4px] border shrink-0 ${
+                playerColor
+                  ? "bg-[#ECEAE4]/10 border-[#ECEAE4]/20 text-[#ECEAE4]"
+                  : "bg-white/[0.03] border-white/10 text-zinc-400"
+              }`}
+            >
+              {playerColor
+                ? "игрок"
+                : game.queuePosition
+                  ? `наблюдатель · #${game.queuePosition}`
+                  : "наблюдатель"}
+            </span>
+          )}
+        </div>
         <span className="text-[11px] font-mono text-zinc-600 select-none flex items-center gap-2.5">
           {showNoRedisHint && (
             <span

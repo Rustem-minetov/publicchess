@@ -135,11 +135,33 @@ function advanceToNextMatch(game: GameState, now: number): boolean {
   const blackDisconnectedOut =
     game.endReason === "disconnect" && game.winner === "w";
 
-  if (oldWhite && !whiteDisconnectedOut) {
+  const keepWhite = Boolean(oldWhite && !whiteDisconnectedOut);
+  const keepBlack = Boolean(oldBlack && !blackDisconnectedOut);
+
+  // If only one player remained (e.g. opponent left) and 1 player is waiting,
+  // keep the remaining player's color instead of swapping them unexpectedly.
+  if (queue.length === 1 && keepWhite !== keepBlack) {
+    const challenger = queue.shift()!;
+    challenger.lastSeenAt = now;
+    if (keepWhite && oldWhite) {
+      oldWhite.lastSeenAt = now;
+      game.white = oldWhite;
+      game.black = challenger;
+    } else if (keepBlack && oldBlack) {
+      oldBlack.lastSeenAt = now;
+      game.white = challenger;
+      game.black = oldBlack;
+    }
+    game.queue = queue;
+    resetBoardState(game, false);
+    return true;
+  }
+
+  if (keepWhite && oldWhite) {
     oldWhite.lastSeenAt = now;
     nextQueue.push(oldWhite);
   }
-  if (oldBlack && !blackDisconnectedOut) {
+  if (keepBlack && oldBlack) {
     oldBlack.lastSeenAt = now;
     nextQueue.push(oldBlack);
   }
