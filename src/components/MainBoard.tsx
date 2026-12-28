@@ -584,7 +584,13 @@ export function MainBoard() {
         },
         body: JSON.stringify({ action: "leave" }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (data.game) {
+          applyServerGame(data.game as PublicGameState, true);
+        }
+        return;
+      }
       explicitlyLeftRef.current = true;
       tokenRef.current = null;
       persistToken(null);
